@@ -1038,6 +1038,7 @@ public sealed partial class DmRuntime {
                 throw new CompatibilityException("fexists path work budget exhausted.");
             _budget -= amount;
         }
+        if (_textFiles?.ProvesRegularFile(path, Work) == true) return new(1f);
         return new(_fileInventory.ContainsPath(path, Work) ? 1f : 0f);
     }
 

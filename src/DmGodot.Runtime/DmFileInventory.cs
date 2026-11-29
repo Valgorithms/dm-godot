@@ -12,6 +12,7 @@ public sealed class DmFileInventory {
     public const int MaximumUtf8Bytes = 16 * 1024 * 1024;
     public const int MaximumPrefixWork = 32 * 1024 * 1024;
     private readonly string[] _files;
+    internal int RegularFileCount => _files.Length;
     private readonly string[] _blocked;
     private readonly string[] _entries;
 

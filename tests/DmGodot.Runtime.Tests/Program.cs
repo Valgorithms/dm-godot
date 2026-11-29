@@ -3424,6 +3424,47 @@ foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
         Throws(() => oneShort.InvokeGlobal("test_file_snapshot", query), "fexists path work budget");
         Check(oneShort.GetGlobal("file_snapshot_result").Value is 0f, "Failed lookup replaced the prior result.");
     }));
+    tests.Add(($"fexists uses an exact text grant and charges misses before the inventory fallback: {artifact}", () => {
+        var project = CompiledProject.Load(artifact);
+        var prefix = "dir/" + new string('x', 48);
+        var names = Enumerable.Range(0, 31).Select(i => prefix + i.ToString("D2")).ToArray();
+        var inventory = new DmFileInventory(names, ["link"]);
+        var texts = new DmTextFileSnapshot(inventory, new Dictionary<string, byte[]> { [names[0]] = [] });
+        DmRuntime Runtime(int budget, DmTextFileSnapshot? snapshot) {
+            var runtime = new DmRuntime(project, inventory, snapshot) { InstructionBudget = budget };
+            runtime.Boot();
+            return runtime;
+        }
+        void Query(DmRuntime runtime, string name) => runtime.InvokeGlobal("test_file_snapshot", new DmValue(name));
+        const int throughCall = 2, afterCall = 3;
+        var comparison = 1 + names[0].Length;
+        var exact = Runtime(throughCall + comparison + afterCall, texts);
+        Query(exact, new string(names[0].AsSpan()));
+        Check(exact.GetGlobal("file_snapshot_result").Number == 1, "An empty granted file must exist.");
+
+        var oneShort = Runtime(throughCall + comparison - 1, texts);
+        Query(oneShort, "z");
+        Throws(() => Query(oneShort, names[0]), "fexists path work budget");
+        Check(oneShort.GetGlobal("file_snapshot_result").Value is 0f, "Failed grant lookup replaced the prior result.");
+        Throws(() => Query(Runtime(throughCall + comparison + afterCall, null), names[0]), "fexists path work budget");
+
+        // The middle inventory file takes one comparison, after the grant miss when a snapshot is supplied.
+        Query(Runtime(throughCall + comparison + afterCall, null), names[15]);
+        Throws(() => Query(Runtime(throughCall + 2 * comparison - 1, texts), names[15]), "fexists path work budget");
+        var fallback = Runtime(throughCall + 2 * comparison + afterCall, texts);
+        Query(fallback, names[15]);
+        Check(fallback.GetGlobal("file_snapshot_result").Number == 1, "Names-only file must still exist.");
+
+        var normal = Runtime(DmRuntime.DefaultInstructionBudget, texts);
+        Throws(() => normal.InvokeGlobal("test_file_snapshot_read", new DmValue(names[15])), "content capability excludes");
+        foreach (var (path, expected) in new[] { ("", 1f), ("dir", 1f), ("dir/", 1f), (names[0] + "/", 0f), ("z", 0f) }) {
+            Query(normal, path);
+            Check(normal.GetGlobal("file_snapshot_result").Value is float actual && actual == expected, "Text grants changed presence for " + path);
+        }
+        Throws(() => Query(normal, "link/child"), "symlink or submodule");
+        Throws(() => Query(normal, "dir/../file"), "file snapshot path");
+        Throws(() => Query(normal, new string('x', DmFileInventory.MaximumPathLength + 1)), "path length");
+    }));
     tests.Add(($"file snapshot bounded shared-prefix lookup preserves prior results: {artifact}", () => {
         var prefix = new string('n', 128);
         var inventory = new DmFileInventory(Enumerable.Range(0, 32).Select(i => prefix + i.ToString("D2") + "/entry.txt"));

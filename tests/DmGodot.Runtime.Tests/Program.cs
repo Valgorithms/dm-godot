@@ -3597,6 +3597,63 @@ foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
         Throws(() => oneShort.InvokeGlobal("test_file_snapshot_read", new DmValue("a")), "file2text work budget");
         Check(oneShort.GetGlobal("file_snapshot_result").Number == 1, "A failed text read replaced the prior result.");
     }));
+    tests.Add(($"file2text reuses a single checked grant and charges its full decoded text: {artifact}", () => {
+        var project = CompiledProject.Load(artifact);
+        var key = new string('a', 48);
+        var path = new string(key.AsSpan());
+        var text = new string('b', 96) + "😀\n";
+        var inventory = new DmFileInventory([key, "empty", "excluded"]);
+        var snapshot = new DmTextFileSnapshot(inventory, new Dictionary<string, byte[]> {
+            [key] = System.Text.Encoding.UTF8.GetBytes(text), ["empty"] = [] });
+        DmRuntime Runtime(int budget) {
+            var runtime = new DmRuntime(project, inventory, snapshot) { InstructionBudget = budget };
+            runtime.Boot();
+            return runtime;
+        }
+        void Exists(DmRuntime runtime, string name) => runtime.InvokeGlobal("test_file_snapshot", name);
+        void Read(DmRuntime runtime, string name) => runtime.InvokeGlobal("test_file_snapshot_read", name);
+
+        // Check "empty", then the long key. Leave room for fixture dispatches and the identity check,
+        // but less than a second search. The exact return budget is tested separately below.
+        var pair = Runtime(16 + (1 + "empty".Length) + (1 + key.Length) + text.Length);
+        pair.InvokeGlobal("test_file_snapshot_checked_read", "empty", "empty");
+        Check(Equals(pair.GetGlobal("file_snapshot_result").Value, ""), "A checked empty file lost its text.");
+        pair.InvokeGlobal("test_file_snapshot_checked_read", path, path);
+        Check(Equals(pair.GetGlobal("file_snapshot_result").Value, text), "Checked read lost the decoded text.");
+        Throws(() => pair.InvokeGlobal("test_file_snapshot_checked_read", path, new string(path.AsSpan())), "file2text work budget");
+        Check(pair.GetGlobal("file_snapshot_result").Value is 1f, "A failed equal-string read replaced the presence result.");
+
+        // The single-read fixture loads its argument and calls, then assigns, pops and returns.
+        const int throughCall = 2, afterCall = 3;
+        var exact = Runtime(throughCall + 1 + text.Length + afterCall);
+        Exists(exact, path);
+        Read(exact, path);
+        Check(Equals(exact.GetGlobal("file_snapshot_result").Value, text), "Exact-budget read failed.");
+        Throws(() => Read(exact, path), "file2text work budget");
+        var oneShort = Runtime(throughCall + 1 + text.Length - 1);
+        Exists(oneShort, path);
+        Throws(() => Read(oneShort, path), "file2text work budget");
+        Check(oneShort.GetGlobal("file_snapshot_result").Value is 1f, "A failed text return replaced the prior result.");
+
+        Exists(exact, path);
+        Read(exact, "missing");
+        Check(exact.GetGlobal("file_snapshot_result").IsNull, "A missed path received a prior grant.");
+        Throws(() => Read(exact, path), "file2text work budget");
+        Exists(exact, path);
+        Throws(() => Read(exact, "excluded"), "content capability excludes");
+        Throws(() => Read(exact, path), "file2text work budget");
+        Exists(exact, path);
+        Exists(exact, "empty");
+        Throws(() => Read(exact, path), "file2text work budget");
+        Exists(exact, path);
+        Exists(exact, "missing");
+        Throws(() => Read(exact, path), "file2text work budget");
+
+        var cold = Runtime(throughCall + 1 + text.Length + afterCall);
+        Exists(exact, path);
+        Throws(() => Read(cold, path), "file2text work budget");
+        Read(exact, path);
+    }));
     tests.Add(($"text default denial, identity binding and atomic work guards: {artifact}", () => {
         var project = CompiledProject.Load(artifact);
         var bare = new DmRuntime(project); bare.Boot();

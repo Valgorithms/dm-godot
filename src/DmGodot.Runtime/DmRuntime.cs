@@ -92,6 +92,9 @@ public sealed partial class DmRuntime {
 
     private readonly DmFileInventory? _fileInventory;
     private readonly DmTextFileSnapshot? _textFiles;
+    // One positive grant from this runtime's immutable snapshot. Either file native
+    // consumes or replaces it; an unchecked inventory-only path never enters the slot.
+    private (string Path, string Text)? _pendingTextGrant;
     private readonly DmMapIconInventory? _mapIcons;
 
     // Retain the existing constructor for hosts built against the three-argument signature.
@@ -1011,6 +1014,8 @@ public sealed partial class DmRuntime {
     }
 
     private DmValue FileText(DmValue value) {
+        var grant = _pendingTextGrant;
+        _pendingTextGrant = null;
         if (value.Value is DmResource)
             throw new CompatibilityException("file2text embedded resource bytes are not represented by the text capability.");
         if (value.Value is not string path) return DmValue.Null;
@@ -1021,13 +1026,17 @@ public sealed partial class DmRuntime {
                 throw new CompatibilityException("file2text work budget exhausted.");
             _budget -= amount;
         }
-        var result = _textFiles.ReadText(path, Work);
+        if (grant.HasValue) Work(1);
+        var result = grant is { } known && ReferenceEquals(path, known.Path)
+            ? known.Text
+            : _textFiles.ReadText(path, Work);
         if (result is null) return DmValue.Null;
         Work(result.Length); // Charge every immutable returned UTF-16 code unit before publication.
         return new(result);
     }
 
     private DmValue FileExists(DmValue value) {
+        _pendingTextGrant = null;
         // Compiler embedded resources are distinct from native file() references;
         // the latter API is unsupported. Measured embedded text resources return null.
         if (value.Value is not string path) return DmValue.Null;
@@ -1038,7 +1047,10 @@ public sealed partial class DmRuntime {
                 throw new CompatibilityException("fexists path work budget exhausted.");
             _budget -= amount;
         }
-        if (_textFiles?.ProvesRegularFile(path, Work) == true) return new(1f);
+        if (_textFiles?.FindTextForExistenceCheck(path, Work) is { } text) {
+            _pendingTextGrant = (path, text);
+            return new(1f);
+        }
         return new(_fileInventory.ContainsPath(path, Work) ? 1f : 0f);
     }
 

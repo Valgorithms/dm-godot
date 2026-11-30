@@ -91,27 +91,26 @@ public sealed class DmTextFileSnapshot {
 
     // Each grant was validated as an exact regular file in this immutable inventory.
     // A miss leaves other tracked files, directories and blocked paths to the inventory.
-    internal bool ProvesRegularFile(string path, Action<int> work) =>
-        _paths.Length < Inventory.RegularFileCount && FindGrantedFile(path, work) >= 0;
+    internal string? FindTextForExistenceCheck(string path, Action<int> work) =>
+        _paths.Length < Inventory.RegularFileCount ? FindGrantedText(path, work) : null;
 
-    private int FindGrantedFile(string path, Action<int> work) {
+    private string? FindGrantedText(string path, Action<int> work) {
         if (path is null || path.Length > DmFileInventory.MaximumPathLength)
             throw new CompatibilityException("File snapshot path length limit exceeded.");
-        if (path.Length == 0 || path.EndsWith('/')) return -1;
+        if (path.Length == 0 || path.EndsWith('/')) return null;
         var low = 0; var high = _paths.Length;
         while (low < high) {
             var middle = low + (high - low) / 2;
             work(1 + Math.Min(_paths[middle].Length, path.Length));
             var order = string.CompareOrdinal(_paths[middle], path);
-            if (order == 0) return middle;
+            if (order == 0) return _texts[middle];
             if (order < 0) low = middle + 1; else high = middle;
         }
-        return -1;
+        return null;
     }
 
     internal string? ReadText(string path, Action<int> work) {
-        var grant = FindGrantedFile(path, work);
-        if (grant >= 0) return _texts[grant];
+        if (FindGrantedText(path, work) is { } text) return text;
         if (!Inventory.ContainsPath(path, work)) return null;
         if (!Inventory.ContainsRegularFile(path, work)) return string.Empty;
         throw new CompatibilityException("file2text content capability excludes this tracked file.");

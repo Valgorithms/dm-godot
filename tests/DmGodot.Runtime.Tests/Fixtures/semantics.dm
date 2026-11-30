@@ -531,6 +531,10 @@ var/file_snapshot_result
 /proc/test_file_snapshot_read(value)
     file_snapshot_result = file2text(value)
 
+/proc/test_file_snapshot_checked_read(checked_path, read_path)
+    file_snapshot_result = fexists(checked_path)
+    file_snapshot_result = file2text(read_path)
+
 /proc/test_file_snapshot_literal()
     file_snapshot_result = fexists('semantics.dm')
 /proc/test_file_snapshot_file(value)

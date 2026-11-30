@@ -1,5 +1,4 @@
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 
 namespace DmGodot.Runtime;
 
@@ -47,17 +46,7 @@ public sealed partial class DmRuntime {
                         throw new CompatibilityException("Const native matrix coefficients are not implemented.");
                 }
             }
-            if (!_typeDefaults.TryGetValue(typeId, out var cached)) {
-                // GetTypeDefaults copies and hashes inherited and declared slots;
-                // bound those copies and decoding before any new prototype is built.
-                if (prototype is not null)
-                    foreach (var name in prototype.Variables.Keys) MatrixWork(1L + name.Length);
-                if (type.Variables is not null)
-                    foreach (var (name, raw) in type.Variables)
-                        MatrixWork(1L + name.Length + JsonMarshal.GetRawUtf8Value(raw).Length);
-                cached = GetTypeDefaults(typeId, initializeLater: false);
-            }
-            prototype = cached;
+            prototype = GetNativeDefaults(typeId, prototype, MatrixWork);
         }
         // Preserve inherited scalar user fields. Unknown native coefficient schemas or
         // an absent declaration must not silently turn into a fabricated matrix type.
@@ -90,7 +79,7 @@ public sealed partial class DmRuntime {
         var layout = GetMatrixLayout();
         MatrixWork(layout.CopyWork);
         var prototype = layout.Prototype;
-        var matrix = DmObject.CreateNativeMatrix(Project.MatrixTypeId, prototype.Variables, prototype.Type, prototype.ParentType);
+        var matrix = DmObject.CreateNativeMatrix(Project.MatrixTypeId, prototype);
         matrix.SetVariable("a", coefficients.A); matrix.SetVariable("b", coefficients.B);
         matrix.SetVariable("c", coefficients.C); matrix.SetVariable("d", coefficients.D);
         matrix.SetVariable("e", coefficients.E); matrix.SetVariable("f", coefficients.F);

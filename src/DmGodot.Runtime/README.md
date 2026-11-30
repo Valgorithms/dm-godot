@@ -94,7 +94,8 @@ revision and opcode hash are checked separately by the build tooling and loader.
   `DmMapIconInventory` binds the exact compiler resource index and token to an
   explicitly approved regular DMI asset in the tracked game inventory. The host
   verifies the source asset and its kind when preparing the binding. The runtime
-  uses only names and never opens the compiler token as a path. This capability
+  uses the approved resource identity for map reads. The compiler token is never
+  opened as a path. This capability
   is independent of the file inventory used by `fexists` and `file2text`.
   The instance's `New()` sees the map override. A sibling keeps its own override
   or inherited default. With the capability enabled a null icon reads as null.
@@ -103,6 +104,18 @@ revision and opcode hash are checked separately by the build tooling and loader.
   The runtime rejects other overrides, unapproved resources, gameplay icon writes
   and stringification of approved icons. Rendering and image operations remain
   unsupported. Native BYOND also accepts some non-DMI resources in this field.
+- `new /icon(resource)` and the standard `icon(resource)` wrapper construct a
+  fresh object for a compiler DMI literal. Up to four trailing null selectors
+  are accepted. Assignment aliases the object, and ordinary declared scalar
+  variables belong to the instance. Instances share the original immutable
+  image bytes. The host must explicitly supply content for the exact binding
+  with its length, Git blob ID and SHA-256. The generic probe accepts canonical
+  base64 in the optional `base64` field of that `--map-icons` entry. The runtime
+  checks the bytes and DMI envelope at admission. Each asset is limited to
+  64 KiB and the runtime inventory to 1 MiB of icon bytes.
+  Construction supports the standard native `/icon.New` with no executable
+  type initializer. Subtypes, non-null selectors, icon methods, pixel edits,
+  rendering and conversion of an icon to text still need implementation.
 - Static mapped movable name/icon_state overrides and reads preserve their raw values.
   Native name reads keep strings and normalize other overridden values to ""; native
   icon_state reads keep strings (including empty) and normalize nonstrings to null.
@@ -262,8 +275,8 @@ Ordinary user-declared variables remain readable and writable.
 Full containment/movement, native managed object creation,
 GC/deletion, strict-list operators/enumeration/native methods, dynamic calls, native interfaces,
 files, database APIs, persistence, browser UI, resources/rendering, and most
-built-ins still need implementation. Constant tagged resources retain paths;
-this runtime does not load their image bytes. Unimplemented runtime-managed world
+built-ins still need implementation. Constant tagged resources retain compiler tokens. An explicit icon content grant
+can supply immutable image bytes for resource-backed construction. Unimplemented runtime-managed world
 fields, including `tick_usage`, `contents`, and `realtime`, raise source-located
 errors instead of returning compiler placeholder values. Reads of implemented
 `time`/map dimensions and a narrow list of static world settings remain supported.

@@ -59,8 +59,6 @@ public sealed partial class DmRuntime {
     private readonly PriorityQueue<Fiber, (double Time, long Sequence)> _queue = new();
     private readonly DmValue[] _globals;
     private readonly Dictionary<int, TypeDefaults> _typeDefaults = [];
-    private sealed record TypeDefaults(IReadOnlyDictionary<string, DmValue> Variables,
-        DmValue Type, DmValue ParentType, string? ExecutableInitializerType);
     private long _sequence;
     private bool _booted;
     private Fiber? _parkedGlobalInitializer;
@@ -268,7 +266,7 @@ public sealed partial class DmRuntime {
     private DmObject CreateInstance(int id, bool initializeLater = false) {
         if (id < 0 || id >= Data.Types.Length) throw new CompatibilityException($"Invalid type ID {id}.");
         var defaults = GetTypeDefaults(id, initializeLater);
-        return new DmObject(id, Data.Types[id].Path, defaults.Variables, defaults.Type, defaults.ParentType);
+        return new DmObject(id, Data.Types[id].Path, defaults);
     }
 
     private TypeDefaults GetTypeDefaults(int id, bool initializeLater, bool mappedTurf = false) {
@@ -329,6 +327,18 @@ public sealed partial class DmRuntime {
         }
         return inherited!;
     }
+    // Call in parent-first order. Bound the dictionary copies, key hashing and
+    // value conversion before building a previously unseen native prototype.
+    private TypeDefaults GetNativeDefaults(int typeId, TypeDefaults? parent, Action<long> work) {
+        if (_typeDefaults.TryGetValue(typeId, out var cached)) return cached;
+        if (parent is not null)
+            foreach (var name in parent.Variables.Keys) work(1L + name.Length);
+        if (Data.Types[typeId].Variables is { } fields)
+            foreach (var (name, raw) in fields)
+                work(1L + name.Length + System.Runtime.InteropServices.JsonMarshal.GetRawUtf8Value(raw).Length);
+        return GetTypeDefaults(typeId, initializeLater: false);
+    }
+
     private DmValue ConvertValue(JsonElement value) => value.ValueKind switch {
         JsonValueKind.Null => DmValue.Null,
         JsonValueKind.Number => new(value.GetSingle()),
@@ -481,7 +491,7 @@ public sealed partial class DmRuntime {
     private DmObject CreateMapTurf(int typeId, Dictionary<string, JsonElement>? overrides,
         Dictionary<int, TurfInitializerPlan> plans) {
         var defaults = GetTypeDefaults(typeId, initializeLater: true, mappedTurf: true);
-        var turf = new DmObject(typeId, Data.Types[typeId].Path, defaults.Variables, defaults.Type, defaults.ParentType);
+        var turf = new DmObject(typeId, Data.Types[typeId].Path, defaults);
         TurfInitializerPlan? plan = null;
         if (defaults.ExecutableInitializerType is not null) {
             if (!plans.TryGetValue(typeId, out plan)) {
@@ -846,7 +856,7 @@ public sealed partial class DmRuntime {
         if (_mapIcons is null) return value.ToString();
         // Datum output follows its name. Apply the same resource rule at the end
         // of the chain and bound cycles without recursively calling ToString().
-        while (value.Value is DmObject { IsNativeMatrix: false } obj &&
+        while (value.Value is DmObject { IsNativeMatrix: false, IconSource: null } obj &&
             obj.TryGetVariable("name", out var name) && !name.IsNull) {
             ChargeMapIconWork(1);
             value = name;
@@ -1067,14 +1077,20 @@ public sealed partial class DmRuntime {
         }
         return datum;
     }
-    private bool CanExecuteEmpty(Procedure proc) {
+    private bool CanExecuteEmpty(Procedure proc, DmObject? receiver) {
+        if (receiver?.IconSource is not null) return false;
         // The pinned JSON has no native flag. Its native registry has no custom
         // ordinary-datum owners; inherited stubs retain their built-in owner.
         return proc.Name is "New" or "Del" ||
             (Data.Types[proc.OwningTypeId].Path != "/datum" && IsOrdinaryDatumType(proc.OwningTypeId));
     }
-    private void BeginConstruction(Fiber fiber, Frame caller, int typeId, DmValue[] args) {
+    private void BeginConstruction(Fiber fiber, Frame caller, int typeId, byte mode, int count) {
         if (typeId < 0 || typeId >= Data.Types.Length) throw new CompatibilityException("Invalid construction type ID.");
+        if (Data.Types[typeId].Path == "/icon") {
+            caller.Push(new DmValue(CreateResourceIcon(caller, typeId, mode, count)));
+            return;
+        }
+        var args = Arguments(caller, mode, count);
         if (!IsOrdinaryDatumType(typeId))
             throw new CompatibilityException($"Construction of native/atom type {Data.Types[typeId].Path} is not implemented.");
         var instance = CreateInstance(typeId, initializeLater: true);
@@ -1185,7 +1201,7 @@ public sealed partial class DmRuntime {
                         } else if (proc.OwningTypeId == 0 && proc.Name == "splittext" && proc.Bytecode is not { Length: > 0 }) {
                             frame.Push(new DmValue(SplitText(args)));
                         } else {
-                            if (proc.Bytecode is not { Length: > 0 } && !CanExecuteEmpty(proc))
+                            if (proc.Bytecode is not { Length: > 0 } && !CanExecuteEmpty(proc, src))
                                 throw new CompatibilityException($"Native proc '{proc.Name}' is not implemented.");
                             if (fiber.Frames.Count >= 512) throw new CompatibilityException("Procedure call depth limit exceeded.");
                             fiber.Frames.Add(new Frame(proc, src, args) { Usr = frame.Usr });
@@ -1199,7 +1215,7 @@ public sealed partial class DmRuntime {
                             throw new CompatibilityException($"Cannot call method '{name}' on a null or non-object receiver.");
                         var proc = ResolveProc(instance.TypeId, name)
                             ?? throw new CompatibilityException($"Type {instance.TypePath} has no procedure '{name}'.");
-                        if (proc.Bytecode is not { Length: > 0 } && !CanExecuteEmpty(proc))
+                        if (proc.Bytecode is not { Length: > 0 } && !CanExecuteEmpty(proc, instance))
                             throw new CompatibilityException($"Native proc '{proc.Name}' is not implemented.");
                         PushFrame(fiber, new Frame(proc, instance, args) { Usr = frame.Usr });
                         break;
@@ -1238,7 +1254,7 @@ public sealed partial class DmRuntime {
                     }
                     case DreamProcOpcode.CreateObjectDirect: {
                         var typeId = frame.Reader.Int();
-                        BeginConstruction(fiber, frame, typeId, Arguments(frame));
+                        BeginConstruction(fiber, frame, typeId, frame.Reader.Byte(), frame.Reader.Int());
                         break;
                     }
                     case DreamProcOpcode.CreateObject: {
@@ -1247,7 +1263,7 @@ public sealed partial class DmRuntime {
                         if (!overrides.IsNull) throw new CompatibilityException("Construction variable overrides are not implemented.");
                         if (type.Value is not DmTypeReference reference)
                             throw new CompatibilityException("Dynamic construction requires a type reference.");
-                        BeginConstruction(fiber, frame, reference.Id, Arguments(frame, mode, count));
+                        BeginConstruction(fiber, frame, reference.Id, mode, count);
                         break;
                     }
                     case DreamProcOpcode.Spawn: {
@@ -1791,6 +1807,7 @@ public sealed partial class DmRuntime {
             throw new CompatibilityException($"alist.{name} is not implemented.");
         }
         if (owner.Value is not DmObject obj) throw new CompatibilityException($"Cannot read field '{name}' on this value.");
+        if (obj.IconSource is not null) CheckIconField(name);
         if (name == "transform" && HasNativeTransform(obj)) return new DmValue(ReadTransform(obj));
         if (ReferenceEquals(obj, World)) {
             if (BuiltinWorldFields.Contains(name) && !ReadableWorldFields.Contains(name))
@@ -1887,6 +1904,7 @@ public sealed partial class DmRuntime {
     private void SetField(DmValue owner, string name, DmValue value) {
         if (owner.Value is DmAssocList) throw new CompatibilityException($"Mutation of alist.{name} is not implemented.");
         if (owner.Value is not DmObject obj || !obj.HasVariable(name)) throw new CompatibilityException($"Cannot assign field '{name}'.");
+        if (obj.IconSource is not null) CheckIconField(name);
         if (name == "transform" && HasNativeTransform(obj)) { WriteTransform(obj, value); return; }
         if (obj.IsNativeMatrix && name is "a" or "b" or "c" or "d" or "e" or "f")
             FiniteCoefficient(value);
@@ -1895,6 +1913,11 @@ public sealed partial class DmRuntime {
         if (ReferenceEquals(obj, World) && BuiltinWorldFields.Contains(name)) throw new CompatibilityException($"Mutation of world.{name} is not implemented.");
         if (name is "type" or "parent_type" or "vars")
             throw new CompatibilityException($"Mutation of datum.{name} is not implemented.");
+        // The first write to an icon materializes its inherited scalar slots.
+        if (obj.IconSource is not null && obj.DeferredVariables is { } slots) {
+            IconWork(4);
+            foreach (var slot in slots.Keys) IconWork(1L + slot.Length);
+        }
         obj.SetVariable(name, value);
     }
     private static void Return(Fiber fiber, DmValue value) {

@@ -12,6 +12,7 @@ public readonly record struct DmValue(object? Value) {
     public override string ToString() => Value switch {
         null => "", float n => n.ToString("G9", CultureInfo.InvariantCulture), string s => s,
         DmTypeReference t => t.Path, DmResource r => r.Path,
+        DmObject { IconSource: not null } => throw new CompatibilityException("Icon stringification is not implemented."),
         DmObject { IsNativeMatrix: true } => throw new CompatibilityException("Matrix stringification is not implemented."),
         DmObject o => o.TryGetVariable("name", out var n) && !n.IsNull ? n.ToString() : o.TypePath,
         DmList => throw new CompatibilityException("List stringification is not implemented."),
@@ -24,14 +25,16 @@ public readonly record struct DmValue(object? Value) {
 }
 public sealed record DmTypeReference(int Id, string Path);
 public sealed record DmResource(string Path);
+internal sealed record TypeDefaults(IReadOnlyDictionary<string, DmValue> Variables,
+    DmValue Type, DmValue ParentType, string? ExecutableInitializerType);
+
 public sealed class DmObject {
+    internal DmIconSource? IconSource { get; private init; }
     internal bool IsNativeMatrix { get; private init; }
     public int TypeId { get; }
     public string TypePath { get; }
     private Dictionary<string, DmValue>? _variables;
-    private IReadOnlyDictionary<string, DmValue>? _defaults;
-    private readonly DmValue _type;
-    private readonly DmValue _parentType;
+    private TypeDefaults? _defaults;
 
     // Preserve the public mutable Dictionary API and stable alias identity. Once
     // exposed or written, this dictionary is authoritative, even after Clear/Remove.
@@ -41,38 +44,37 @@ public sealed class DmObject {
         TypeId = typeId; TypePath = typePath;
         _variables = new(StringComparer.Ordinal);
     }
-    internal DmObject(int typeId, string typePath, IReadOnlyDictionary<string, DmValue> defaults,
-        DmValue type, DmValue parentType) {
+    internal DmObject(int typeId, string typePath, TypeDefaults defaults) {
         TypeId = typeId; TypePath = typePath;
         _defaults = defaults;
-        _type = type;
-        _parentType = parentType;
     }
-    internal static DmObject CreateNativeMatrix(int id, IReadOnlyDictionary<string, DmValue> defaults,
-        DmValue type, DmValue parentType) => new(id, "/matrix", defaults, type, parentType) { IsNativeMatrix = true };
+    internal static DmObject CreateNativeMatrix(int id, TypeDefaults defaults) =>
+        new(id, "/matrix", defaults) { IsNativeMatrix = true };
+    internal static DmObject CreateResourceIcon(int id, TypeDefaults defaults, DmIconSource source) =>
+        new(id, "/icon", defaults) { IconSource = source };
 
     private Dictionary<string, DmValue> MaterializeVariables() {
         if (_variables is not null) return _variables;
-        var defaults = _defaults!;
+        var defaults = _defaults!.Variables;
         var count = defaults.Count + (defaults.ContainsKey("type") ? 0 : 1) + (defaults.ContainsKey("parent_type") ? 0 : 1);
         var variables = new Dictionary<string, DmValue>(count, StringComparer.Ordinal);
         foreach (var pair in defaults) variables.Add(pair.Key, pair.Value);
         // Existing metadata keys keep their positions; missing keys append in order.
-        variables["type"] = _type;
-        variables["parent_type"] = _parentType;
+        variables["type"] = _defaults!.Type;
+        variables["parent_type"] = _defaults!.ParentType;
         _variables = variables;
         _defaults = null;
         return variables;
     }
     internal bool TryGetVariable(string name, out DmValue value) {
         if (_variables is not null) return _variables.TryGetValue(name, out value);
-        if (name == "type") { value = _type; return true; }
-        if (name == "parent_type") { value = _parentType; return true; }
-        return _defaults!.TryGetValue(name, out value);
+        if (name == "type") { value = _defaults!.Type; return true; }
+        if (name == "parent_type") { value = _defaults!.ParentType; return true; }
+        return _defaults!.Variables.TryGetValue(name, out value);
     }
     internal DmValue GetVariableOrDefault(string name) => TryGetVariable(name, out var value) ? value : DmValue.Null;
     internal bool HasVariable(string name) => TryGetVariable(name, out _);
-    internal IReadOnlyDictionary<string, DmValue>? DeferredVariables => _defaults;
+    internal IReadOnlyDictionary<string, DmValue>? DeferredVariables => _defaults?.Variables;
     internal void SetVariable(string name, DmValue value) => MaterializeVariables()[name] = value;
 }
 /// <summary>Ordered list entries plus associative keys, distinct from a host dictionary.</summary>

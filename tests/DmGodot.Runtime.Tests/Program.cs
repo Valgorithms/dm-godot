@@ -1419,21 +1419,31 @@ tests.Add(("public object constructor remains empty with stable ordinal dictiona
     Check(alias.Count == 2, "Public dictionary comparer changed.");
 }));
 tests.Add(("deferred defaults preserve metadata collisions and insertion order", () => {
-    var ctor = typeof(DmObject).GetConstructors(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).Single();
-    var defaults = new System.Collections.ObjectModel.ReadOnlyDictionary<string, DmValue>(
-        new Dictionary<string, DmValue>(StringComparer.Ordinal) {
-            ["first"] = 1, ["parent_type"] = 99, ["middle"] = DmValue.Null, ["type"] = 98
-        });
-    var type = new DmValue(new DmTypeReference(2, "/datum/child"));
-    var parent = new DmValue(new DmTypeReference(1, "/datum"));
-    var instance = (DmObject)ctor.Invoke(new object[] { 2, "/datum/child", defaults, type, parent });
+    var json = JsonNode.Parse(File.ReadAllText(semanticsPath))!;
+    var datum = TypeId(json, "/datum");
+    var child = TypeId(json, "/datum/storage_only");
+    json["Types"]![datum]!["Variables"] = null;
+    json["Types"]![child]!["Variables"] = new JsonObject {
+        ["first"] = 1, ["parent_type"] = 99, ["middle"] = null, ["type"] = 98
+    };
+    var runtime = new DmRuntime(CompiledProject.Parse(json.ToJsonString()));
+    runtime.Boot();
+    DmObject Allocate() {
+        runtime.InvokeGlobal("test_storage_allocate");
+        return (DmObject)runtime.GetGlobal("storage_last").Value!;
+    }
+    var type = new DmValue(new DmTypeReference(child, "/datum/storage_only"));
+    var parent = new DmValue(new DmTypeReference(datum, "/datum"));
+    var instance = Allocate();
     var alias = instance.Variables;
     Check(alias.Keys.SequenceEqual(new[] { "first", "parent_type", "middle", "type" }), "Metadata override moved existing dictionary keys.");
     Check(alias["type"].Equals(type) && alias["parent_type"].Equals(parent) && alias.ContainsKey("middle") && alias["middle"].IsNull,
         "Metadata precedence or present-null field changed.");
     alias.Clear();
     Check(ReferenceEquals(alias, instance.Variables) && instance.Variables.Count == 0, "Clear resurrected defaults or metadata.");
-    Check(defaults["type"].Number == 98 && defaults.Count == 4, "Materialization mutated defaults.");
+    var sibling = Allocate().Variables;
+    Check(sibling["first"].Number == 1 && sibling["type"].Equals(type) && sibling.Count == 4,
+        "Exposing and clearing one instance mutated a sibling's defaults.");
 }));
 foreach (var artifact in new[] { semanticsPath, optimizedPath })
     tests.Add(($"dictionary exposure and internal writes preserve authoritative host aliases: {artifact}", () => {
@@ -3174,6 +3184,132 @@ foreach (var artifact in new[] { entityOverridePath, entityOverrideOptimizedPath
         Throws(() => new DmMapIconInventory(project, files, [binding, binding]), "Duplicate");
         Throws(() => new DmMapIconInventory(project, files, [binding, binding with { InventoryPath = "icons/other.dmi" }]), "Duplicate");
     }));
+    DmIconContent SignContent() {
+        using var fixture = typeof(Program).Assembly.GetManifestResourceStream("icon-fixture.dmi")
+            ?? throw new Exception("Missing embedded DMI fixture.");
+        var bytes = new byte[fixture.Length];
+        fixture.ReadExactly(bytes);
+        return new(bytes, 334, "465c1d7acc342b454e5531344f334fe83b63e407",
+            "1b7bd7936b9ba68d80ae20c10e947e4a65a26519e55ce80b80cf13143da83f0e");
+    }
+    DmMapIconInventory GrantContent(CompiledProject project, string token, int index, DmIconContent content) =>
+        new(project, new DmFileInventory([iconAsset]), [new DmMapIconBinding(index, token, iconAsset) { Content = content }]);
+
+    tests.Add(($"resource-backed icons have distinct identity with independent instance state: {artifact}", () => {
+        var (_, token, index) = SignMap();
+        var json = JsonNode.Parse(File.ReadAllText(artifact))!;
+        var id = TypeId(json, "/icon");
+        var literal = json["Procs"]!.AsArray().Single(p => p!["Name"]!.GetValue<string>() == "construct_literal_icon")!;
+        json["GlobalInitProc"] = literal.DeepClone();
+        var project = CompiledProject.Parse(json.ToJsonString());
+        var content = SignContent();
+        var icons = GrantContent(project, token, index, content);
+        Array.Clear(content.Bytes);
+        using var session = new DmStartupSession(project, mapIcons: icons);
+        Check(session.Advance() is null, "Startup published during icon initialization.");
+        var runtime = session.Advance() ?? throw new Exception("Completed startup did not publish.");
+        var first = runtime.GetGlobal("constructed_icon");
+        Check(first.Value is DmObject { TypePath: "/icon" } a && a.TypeId == id &&
+            a.Variables["type"].Value is DmTypeReference { Path: "/icon" }, "Literal did not create a /icon instance.");
+        var kind = new DmValue(new DmTypeReference(id, "/icon"));
+        runtime.InvokeGlobal("construct_dynamic_icon", kind, new DmValue(new DmResource(token)));
+        var second = runtime.GetGlobal("constructed_icon");
+        Check(second.Value is DmObject { TypePath: "/icon" } && !ReferenceEquals(first.Value, second.Value),
+            "Two constructors shared a mutable icon or returned a static resource.");
+        runtime.InvokeGlobal("construct_wrapped_icon");
+        var wrapped = runtime.GetGlobal("constructed_icon");
+        Check(wrapped.Value is DmObject { TypePath: "/icon" } && !ReferenceEquals(wrapped.Value, second.Value),
+            "The standard icon(resource) wrapper did not create a fresh instance.");
+        // The bytes are intentionally unavailable to DM. Check their ownership until a pixel operation is supported.
+        var sourceProperty = typeof(DmObject).GetProperty("IconSource",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var source = sourceProperty.GetValue(first.Value)!;
+        var bytes = source.GetType().GetProperty("Bytes",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetGetMethod(true)!
+            .CreateDelegate<ReadIconBytes>(source);
+        Check(ReferenceEquals(source, sourceProperty.GetValue(second.Value)) && bytes().SequenceEqual(SignContent().Bytes),
+            "Icons did not share immutable verified bytes independent of the caller's buffer.");
+        foreach (var (other, equal) in new[] { (first, 1f), (second, 0f), (new DmValue(new DmResource(token)), 0f) }) {
+            runtime.InvokeGlobal("compare_constructed_icons", first, other);
+            Check(runtime.GetGlobal("constructed_icon").Number == equal, "DM equality disagreed with icon identity.");
+        }
+        runtime.InvokeGlobal("label_constructed_icon", first, "alias write");
+        Check(ReferenceEquals(runtime.GetGlobal("constructed_icon").Value, first.Value) &&
+            ((DmObject)first.Value!).Variables["fixture_label"].ToString() == "alias write" &&
+            ((DmObject)second.Value!).Variables["fixture_label"].ToString() == "fresh",
+            "Mutation through a DM alias did not stay on its own icon.");
+        Throws(() => runtime.InvokeGlobal("inspect_icon_width", first), "Width");
+        Throws(() => runtime.InvokeGlobal("output_object", first), "Icon stringification");
+        Throws(() => runtime.InvokeGlobal("read_icon_native_slot", first), "Native /icon field");
+        Throws(() => runtime.InvokeGlobal("write_icon_native_slot", first), "Native /icon field");
+        Throws(() => runtime.InvokeGlobal("call_icon_new", first), "New");
+        Throws(() => runtime.InvokeGlobal("call_icon_del", first), "Del");
+        Check(ReferenceEquals(runtime.GetGlobal("constructed_icon").Value, first.Value),
+            "Unsupported icon method changed the caller's target.");
+    }));
+    tests.Add(($"resource-backed icon construction requires exact admitted content and argument shape: {artifact}", () => {
+        var (_, token, index) = SignMap();
+        var json = JsonNode.Parse(File.ReadAllText(artifact))!;
+        var project = CompiledProject.Parse(json.ToJsonString());
+        foreach (var grant in new[] { null, Grant(project, token, index) }) {
+            var denied = new DmRuntime(project, mapIcons: grant);
+            denied.Boot();
+            Throws(() => denied.InvokeGlobal("construct_literal_icon"), "DMI");
+            Check(denied.GetGlobal("constructed_icon").Value is 17f, "Denied creation published a result.");
+        }
+        var runtime = new DmRuntime(project, mapIcons: GrantContent(project, token, index, SignContent()));
+        runtime.Boot();
+        var kind = new DmValue(new DmTypeReference(TypeId(json, "/icon"), "/icon"));
+        foreach (var value in new DmValue[] { DmValue.Null, 1, token })
+            Throws(() => runtime.InvokeGlobal("construct_dynamic_icon", kind, value), "resource");
+        Throws(() => runtime.InvokeGlobal("construct_dynamic_icon", kind, new DmValue(new DmResource(iconAsset))), "approved DMI content");
+        Throws(() => runtime.InvokeGlobal("construct_icon_with_state"), "selectors");
+        Throws(() => runtime.InvokeGlobal("construct_icon_with_zero"), "selectors");
+        Throws(() => runtime.InvokeGlobal("construct_icon_with_extra", kind), "resource");
+        var subtype = new DmValue(new DmTypeReference(TypeId(json, "/icon/fixture_subtype"), "/icon/fixture_subtype"));
+        Throws(() => runtime.InvokeGlobal("construct_dynamic_icon", subtype, new DmValue(new DmResource(token))), "/icon/fixture_subtype");
+        Check(runtime.GetGlobal("constructed_icon").Value is 17f, "An unimplemented constructor form returned a value.");
+    }));
+    tests.Add(($"icon construction charges lookup before publication and validates source evidence: {artifact}", () => {
+        var (_, token, index) = SignMap();
+        var json = JsonNode.Parse(File.ReadAllText(artifact))!;
+        json["Maps"] = new JsonArray();
+        var project = CompiledProject.Parse(json.ToJsonString());
+        var content = SignContent();
+        Throws(() => GrantContent(project, token, index, content with { ByteLength = content.ByteLength + 1 }), "length");
+        Throws(() => GrantContent(project, token, index, content with { BlobId = new string('0', 40) }), "digest");
+        Throws(() => GrantContent(project, token, index, content with { Sha256 = new string('0', 64) }), "digest");
+        var icons = GrantContent(project, token, index, content);
+        var limited = new DmRuntime(project, mapIcons: icons) { InstructionBudget = 16 };
+        limited.Boot();
+        Throws(() => limited.InvokeGlobal("construct_literal_icon"), "budget");
+        Check(limited.GetGlobal("constructed_icon").Value is 17f, "Insufficient work leaked an icon result.");
+        Throws(() => new DmStartupSession(CompiledProject.Parse(json.ToJsonString()), mapIcons: icons), "same compiled project");
+    }));
+    tests.Add(($"resource-backed icon cannot skip an executable initializer or replacement New: {artifact}", () => {
+        var (_, token, index) = SignMap();
+        foreach (var initializer in new[] { false, true }) {
+            var json = JsonNode.Parse(File.ReadAllText(artifact))!;
+            var iconId = TypeId(json, "/icon");
+            var icon = json["Types"]![iconId]!;
+            var procs = json["Procs"]!.AsArray();
+            var ctor = procs.Single(p => p!["Name"]!.GetValue<string>() == "New" && p["OwningTypeId"]!.GetValue<int>() == iconId)!;
+            if (initializer) {
+                var init = procs.First(p => p!["Name"]!.GetValue<string>() == "<init>" && p["Bytecode"] is not null)!;
+                var replacement = init.DeepClone();
+                replacement["OwningTypeId"] = iconId;
+                icon["InitProc"] = procs.Count;
+                procs.Add(replacement);
+            } else {
+                ctor["Bytecode"] = Convert.ToBase64String([(byte)DreamProcOpcode.ReturnFloat, 0, 0, 0, 0]);
+            }
+            var project = CompiledProject.Parse(json.ToJsonString());
+            var runtime = new DmRuntime(project, mapIcons: GrantContent(project, token, index, SignContent()));
+            runtime.Boot();
+            Throws(() => runtime.InvokeGlobal("construct_literal_icon"), initializer ? "initializ" : "New");
+            Check(runtime.GetGlobal("constructed_icon").Value is 17f, "A replaced native hook returned an incomplete icon.");
+        }
+    }));
     tests.Add(($"incomplete optional resource tables cannot grant icons: {artifact}", () => {
         var good = JsonNode.Parse(File.ReadAllText(artifact))!;
         var token = good["Resources"]![0]!.GetValue<string>();
@@ -4026,6 +4162,8 @@ foreach (var (name, run) in tests) {
 }
 Console.WriteLine($"{tests.Count - failed}/{tests.Count} runtime tests passed.");
 return failed == 0 ? 0 : 1;
+
+delegate ReadOnlySpan<byte> ReadIconBytes();
 
 sealed class SubtractionHostValue {
     public int EqualityCalls;

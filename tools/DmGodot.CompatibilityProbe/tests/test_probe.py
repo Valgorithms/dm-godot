@@ -230,6 +230,29 @@ class ProbeTests(unittest.TestCase):
                 self.assertEqual(report["runtime_status"], "boot_returned")
                 self.assertEqual(report["map_icon_inventory_sha256"], hashlib.sha256(icons.read_bytes()).hexdigest())
                 self.assertEqual(report["file_inventory_sha256"], file_hash)
+            content = dict(binding, base64=base64.b64encode(raw).decode("ascii"))
+            icons.write_text(json.dumps(dict(manifest, bindings=[content])))
+            report = capture_probe(command + icon_args + pins, timeout=15)
+            self.assertEqual(report["runtime_status"], "boot_returned")
+            self.assertEqual(report["map_icon_inventory_sha256"], hashlib.sha256(icons.read_bytes()).hexdigest())
+
+            other = b"not a DMI"
+            wrong_kind = dict(content, bytes=len(other), base64=base64.b64encode(other).decode("ascii"),
+                              oid=hashlib.sha1(b"blob 9\0" + other).hexdigest(), sha256=hashlib.sha256(other).hexdigest())
+            for invalid, message in (
+                (dict(content, sha256="0" * 64), "blob digests"),
+                (dict(content, oid="0" * 40), "blob digests"),
+                (dict(content, bytes=65537), "content length"),
+                (dict(content, bytes=1, base64="eB=="), "content encoding"),
+                (wrong_kind, "DMI PNG"),
+            ):
+                with self.subTest(invalid_content=message):
+                    icons.write_text(json.dumps(dict(manifest, bindings=[invalid])))
+                    failure = capture_probe(command + icon_args + pins, timeout=15)
+                    self.assertEqual(failure["measurement_status"], "error")
+                    error = json.loads(failure["stdout_tail"])
+                    self.assertEqual(error["phase"], "artifact_load")
+                    self.assertIn(message, error["message"])
             for changes in ({"artifact_sha256": "0" * 64}, {"bindings": [dict(binding, index=-1)]},
                             {"bindings": [dict(binding, sha256="invalid")]}, {"bindings": [binding, binding]}):
                 with self.subTest(changes=changes):

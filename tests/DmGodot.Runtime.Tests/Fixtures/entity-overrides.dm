@@ -173,3 +173,52 @@ var/global/observed_py
     observed_py = value:pixel_y
 /proc/initial_offset(value)
     observed_px = initial(value:pixel_x)
+
+// Resource-backed construction uses the same compiled DMI literal as the mapped sign.
+/icon
+    var/fixture_label = "fresh"
+
+/icon/fixture_subtype
+
+var/constructed_icon = 17
+/proc/construct_literal_icon()
+    var/icon/value = new('icons/sign.dmi')
+    constructed_icon = value
+
+/proc/construct_dynamic_icon(kind, source)
+    constructed_icon = new kind(source)
+
+/proc/construct_wrapped_icon()
+    constructed_icon = icon('icons/sign.dmi')
+
+/proc/construct_icon_with_zero()
+    constructed_icon = new /icon('icons/sign.dmi', null, 0)
+
+/proc/construct_icon_with_extra(kind)
+    constructed_icon = new kind('icons/sign.dmi', null, null, null, null, null)
+
+/proc/construct_icon_with_state()
+    constructed_icon = new /icon('icons/sign.dmi', "left")
+
+/proc/label_constructed_icon(icon/value, label)
+    var/icon/alias = value
+    alias.fixture_label = label
+    constructed_icon = alias
+
+/proc/inspect_icon_width(icon/value)
+    constructed_icon = value.Width()
+
+/proc/call_icon_new(icon/value)
+    constructed_icon = value.New('icons/sign.dmi')
+
+/proc/call_icon_del(icon/value)
+    constructed_icon = value.Del()
+
+/proc/read_icon_native_slot(icon/value)
+    constructed_icon = value.icon
+
+/proc/write_icon_native_slot(icon/value)
+    value.icon = null
+
+/proc/compare_constructed_icons(a, b)
+    constructed_icon = (a == b)

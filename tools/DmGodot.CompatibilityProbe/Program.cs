@@ -163,7 +163,8 @@ try {
     if (iconManifest is not null) {
         // The host verifies each regular Git blob, its digests and its DMI kind
         // before issuing this manifest. The probe checks the attestation's shape
-        // and source/project binding. It never opens or decodes image bytes.
+        // and source/project binding. Only an entry with explicit content can
+        // authorize icon construction. No resource token is opened as a path.
         var iconBytes = ReadSmallManifest(iconManifest, "Map icon inventory");
         mapIconHash = Convert.ToHexString(SHA256.HashData(iconBytes)).ToLowerInvariant();
         using var document = JsonDocument.Parse(iconBytes);
@@ -175,12 +176,25 @@ try {
         try {
             var assets = ReadFileInventory(root);
             var bindings = root.GetProperty("bindings").EnumerateArray().Select(entry => {
-                ExactKeys(entry, "index", "token", "path", "oid", "bytes", "sha256");
-                if (entry.GetProperty("bytes").GetInt64() <= 0 ||
-                    !Digest(entry.GetProperty("oid").GetString(), 40) || !Digest(entry.GetProperty("sha256").GetString(), 64))
+                var hasContent = entry.TryGetProperty("base64", out var payload);
+                ExactKeys(entry, hasContent ? ["index", "token", "path", "oid", "bytes", "sha256", "base64"]
+                    : ["index", "token", "path", "oid", "bytes", "sha256"]);
+                var length = entry.GetProperty("bytes").GetInt64();
+                var oid = entry.GetProperty("oid").GetString();
+                var sha256 = entry.GetProperty("sha256").GetString();
+                if (length <= 0 || !Digest(oid, 40) || !Digest(sha256, 64))
                     throw new ArgumentException("Invalid map icon source blob attestation.");
-                return new DmMapIconBinding(entry.GetProperty("index").GetInt32(),
+                var binding = new DmMapIconBinding(entry.GetProperty("index").GetInt32(),
                     entry.GetProperty("token").GetString()!, entry.GetProperty("path").GetString()!);
+                if (!hasContent) return binding;
+                var encoded = payload.GetString();
+                if (length > DmMapIconInventory.MaximumIconBytes || encoded is null ||
+                    encoded.Length != 4 * ((length + 2) / 3))
+                    throw new ArgumentException("Invalid map icon content length.");
+                var raw = Convert.FromBase64String(encoded);
+                if (raw.Length != length || Convert.ToBase64String(raw) != encoded)
+                    throw new ArgumentException("Invalid map icon content encoding.");
+                return binding with { Content = new DmIconContent(raw, (int)length, oid!, sha256!) };
             });
             mapIcons = new DmMapIconInventory(project, assets, bindings);
         } catch (CompatibilityException error) {

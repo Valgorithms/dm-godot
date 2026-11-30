@@ -57,17 +57,28 @@ public sealed class DmTextFileSnapshot {
         string text;
         try { text = StrictUtf8.GetString(bytes); }
         catch (DecoderFallbackException) {
-            // Measured isolated high-byte subset; not a general malformed-UTF8 fallback.
-            if (bom) throw new CompatibilityException("Text snapshot encoding is not supported.");
-            for (var i = 0; i < bytes.Length; i++) {
-                if (bytes[i] < 128) continue;
-                if (!IsSupportedLatin1Byte(bytes, i))
-                    throw new CompatibilityException("Text snapshot encoding is not supported.");
-            }
+            if (bom || !(IsLegacyTextWithoutContinuationBytes(bytes) || HasOnlyIsolatedHighBytes(bytes)))
+                throw new CompatibilityException("Text snapshot encoding is not supported.");
             text = Encoding.Latin1.GetString(bytes);
         }
         return text.Replace("\r", "", StringComparison.Ordinal);
     }
+    // In this measured BYOND 516.1688 subset every high byte stands for its
+    // Latin-1 code point. Excluding continuation bytes prevents a valid UTF-8
+    // subsequence from being reinterpreted inside a mixed input.
+    private static bool IsLegacyTextWithoutContinuationBytes(ReadOnlySpan<byte> bytes) {
+        foreach (var value in bytes)
+            if (value is not (9 or 10 or 13 or >= 0x20 and <= 0x7e or >= 0xc0 and <= 0xfe))
+                return false;
+        return true;
+    }
+
+    private static bool HasOnlyIsolatedHighBytes(ReadOnlySpan<byte> bytes) {
+        for (var i = 0; i < bytes.Length; i++)
+            if (bytes[i] >= 0x80 && !IsSupportedLatin1Byte(bytes, i)) return false;
+        return true;
+    }
+
     // BYOND 516.1688 preserves raw 0xFF before LF and at end of text (EOF or the first NUL).
     private static bool IsSupportedLatin1Byte(ReadOnlySpan<byte> bytes, int i) {
         if (i == 0 || !AsciiLetter(bytes[i - 1])) return false;

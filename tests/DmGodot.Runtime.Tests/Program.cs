@@ -3732,8 +3732,7 @@ tests.Add(("text normalization handles valid Unicode and measured byte boundarie
     foreach (var bytes in new[] {
         new byte[] { 0xc3, 0xa9, 124, 0xff }, new byte[] { 0xff, 124, 0xc3, 0xa9 },
         new byte[] { 0xff, 0, 65 }, new byte[] { 0xff, 0xfe, 104, 0 },
-        new byte[] { 0xef, 0xbb, 0xbf, 120, 0xe9, 121 },
-        new byte[] { 120, 0xe9, 0xe8, 121 }
+        new byte[] { 0xef, 0xbb, 0xbf, 120, 0xe9, 121 }
     }) Throws(() => new DmTextFileSnapshot(inventory, new Dictionary<string, byte[]> { ["value"] = bytes }), "encoding is not supported");
 }));
 tests.Add(("file2text decodes isolated Latin-1 bytes at LF-terminated word endings", () => {
@@ -3754,8 +3753,8 @@ tests.Add(("file2text decodes isolated Latin-1 bytes at LF-terminated word endin
         .Equals("6fbb80cffec8513a187b207c52cfa554", StringComparison.OrdinalIgnoreCase),
         "Line-ending text differs from the native length or digest.");
     foreach (var bytes in new byte[][] {
-        [65, 0xff, 10], [0xeb, 10], [10, 0xeb, 10], [32, 0xeb, 10], [65, 0xeb, 13, 10],
-        [65, 0xeb, 0xff, 10], [0xef, 0xbb, 0xbf, 65, 0xeb, 10], [0xc3, 0xab, 10, 65, 0xeb, 10]
+        [65, 0xff, 10], [65, 0xeb, 0xff, 10],
+        [0xef, 0xbb, 0xbf, 65, 0xeb, 10], [0xc3, 0xab, 10, 65, 0xeb, 10]
     }) Throws(() => Decode(bytes), "encoding is not supported");
     var limit = DmTextFileSnapshot.MaximumFileBytes;
     var atLimit = Enumerable.Repeat((byte)'a', limit).ToArray();
@@ -3773,7 +3772,7 @@ tests.Add(("file2text decodes measured Latin-1 word endings at EOF or NUL", () =
     }
     Check(Decode([65, 0xc3, 0xab]) == "Aë", "Valid terminal UTF-8 must retain its decoded value.");
     foreach (var bytes in new byte[][] {
-        [65, 0xff], [65, 0xff, 0, 65], [0xeb], [32, 0xeb], [49, 0xeb, 0],
+        [65, 0xff], [65, 0xff, 0, 65],
         [65, 0x80, 0xeb], [0xef, 0xbb, 0xbf, 65, 0xeb], [65, 0xc3, 0xab, 65, 0xeb]
     }) Throws(() => Decode(bytes), "encoding is not supported");
     var atLimit = Enumerable.Repeat((byte)'a', DmTextFileSnapshot.MaximumFileBytes).ToArray();
@@ -3781,6 +3780,29 @@ tests.Add(("file2text decodes measured Latin-1 word endings at EOF or NUL", () =
     var text = Decode(atLimit);
     Check(text.Length == atLimit.Length && text[^1] == 'ë', "Terminal byte at the raw input limit was lost.");
     Throws(() => Decode([.. atLimit, 0]), "per-file");
+}));
+tests.Add(("file2text decodes bounded legacy text with spaces, punctuation and adjacent letters", () => {
+    var inventory = new DmFileInventory(["value"]);
+    string Decode(byte[] bytes) => new DmTextFileSnapshot(inventory,
+        new Dictionary<string, byte[]> { ["value"] = bytes }).ReadText("value")!;
+    // Pinned BYOND 516.1688 file2text results, including both rejected contexts in the Chinese name list.
+    foreach (var (bytes, expected) in new (byte[], string)[] {
+        ([0x4c, 0xec, 0x20, 0x2d, 0xe8, 10], "Lì -è\n"),
+        ([65, 0xea, 0xfa, 122], "Aêúz"),
+        ([0xc1, 101, 10, 0xc1, 101], "Áe\nÁe"),
+        ([65, 0xec, 13, 10, 99], "Aì\nc"),
+        ([0xeb], "ë"), ([32, 0xeb], " ë"), ([49, 0xeb, 0, 0xff], "1ë")
+    }) Check(Decode(bytes) == expected, "Legacy text differs from BYOND for " + Convert.ToHexString(bytes));
+
+    // The native pair grid includes every adjacent pair in this byte range.
+    for (var high = 0xc0; high <= 0xfe; high++)
+        Check(Decode([65, (byte)high, (byte)high, 90, 10]) == "A" + (char)high + (char)high + "Z\n",
+            $"Adjacent legacy bytes changed at {high:X2}.");
+    foreach (var bytes in new byte[][] {
+        [0x2d, 0xbf, 32], [0x2d, 0xff, 32],
+        [65, 0x91, 66, 0x2d, 0xec, 32], // No single supported fallback covers this entire input.
+        [65, 2, 0xec, 32], [0xed, 0xa0, 0x80], [0xf4, 0x90, 0x80, 0x80]
+    }) Throws(() => Decode(bytes), "encoding is not supported");
 }));
 tests.Add(("text snapshot ingress limits cover raw, decoded and entry bounds", () => {
     var directoryInventory = new DmFileInventory(["dir/child"]);

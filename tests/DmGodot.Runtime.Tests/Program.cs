@@ -137,7 +137,7 @@ T StartupError<T>(Action action) where T : Exception {
 }
 
 CompiledProject StartupProject(string artifact, bool loopInWorldNew = false, string globalInitializer = "test_startup_global_init",
-    string worldInitializer = "test_arithmetic") {
+    string worldInitializer = "test_arithmetic", Action<JsonNode>? configure = null) {
     var json = JsonNode.Parse(File.ReadAllText(artifact))!;
     var procs = json["Procs"]!.AsArray();
     JsonNode Fixture(string name) => procs.Single(p => p!["Name"]!.GetValue<string>() == name)!;
@@ -151,6 +151,7 @@ CompiledProject StartupProject(string artifact, bool loopInWorldNew = false, str
         ? Convert.ToBase64String([(byte)DreamProcOpcode.Jump, 0, 0, 0, 0])
         : body["Bytecode"]!.GetValue<string>();
     worldNew["SourceInfo"] = loopInWorldNew ? new JsonArray() : body["SourceInfo"]!.DeepClone();
+    configure?.Invoke(json);
     return CompiledProject.Parse(json.ToJsonString());
 }
 
@@ -4469,6 +4470,128 @@ foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
         var runtime = new DmRuntime(CompiledProject.Parse(json.ToJsonString())); runtime.Boot();
         runtime.InvokeGlobal("test_split_default", new DmValue("text"), new DmValue(""));
         Check(runtime.GetGlobal("split_result").Number == 7, "Executable splittext body intercepted by native implementation.");
+    }));
+}
+
+
+foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
+    tests.Add(($"owned global startup constructs separate null-location mobs before and through New: {artifact}", () => {
+        var project = StartupProject(artifact, globalInitializer: "test_offmap_startup", worldInitializer: "test_dispatch_world");
+        using var session = new DmStartupSession(project);
+        for (var i = 0; !session.AdvanceGlobals(1); i++)
+            Check(i < 2000, "Null-location initialization failed to complete within the fixture bound.");
+        Check(session.LogCount == 4 && session.PendingThreads == 0, "Global construction ran callbacks out of order.");
+        var runtime = session.Advance() ?? throw new Exception("Successful startup lost its world.");
+        var first = runtime.GetGlobal("first_offmap_mob");
+        var second = runtime.GetGlobal("second_offmap_mob");
+        Check(first.Value is DmObject && second.Value is DmObject && !ReferenceEquals(first.Value, second.Value) &&
+            runtime.MapEntities.Count == 0, "Null-location mobs must have independent off-map identities.");
+        runtime.InvokeGlobal("test_offmap_after");
+        string Row(string phase, int opacity, int marker) => $"{phase} 1 0 0 0 1 1 {opacity} {marker}";
+        var expected = new[] { Row("child", 1, 0), Row("parent", 1, 0), Row("returned", 1, 0), Row("parent", 0, 0),
+            "world-started", Row("first", 1, 7), Row("second", 0, 0) };
+        Check(runtime.Logs.Select(l => l.Text).SequenceEqual(expected),
+            "Wrong initializer, membership, coordinates, inherited opacity or New order: " + string.Join(", ", runtime.Logs.Select(l => l.Text)));
+
+        foreach (var value in new[] { 0f, -0.5f, 2f }) {
+            runtime.InvokeGlobal("test_offmap_set_opacity", value);
+            runtime.InvokeGlobal("test_offmap_after");
+            Check(runtime.Logs[^2].Text == Row("first", value == 0 ? 0 : 1, 7) && runtime.Logs[^1].Text == Row("second", 0, 0),
+                "A numeric opacity write changed identity or normalization.");
+        }
+        foreach (var invalid in new DmValue[] { "unsupported", float.NaN, float.PositiveInfinity })
+            Throws(() => runtime.InvokeGlobal("test_offmap_set_opacity", invalid), "finite number");
+        Throws(() => runtime.InvokeGlobal("test_offmap_write_const", first), "const null-location mob.stable");
+        Throws(() => runtime.InvokeGlobal("test_offmap_set_loc"), "null-location mob.loc");
+        Throws(() => runtime.InvokeGlobal("test_offmap_read_contents"), "null-location mob.contents");
+        runtime.InvokeGlobal("test_offmap_after");
+        Check(runtime.Logs[^2].Text == Row("first", 1, 7), "A rejected native write changed the instance.");
+        Throws(() => runtime.InvokeGlobal("test_offmap_startup"), "native/atom type");
+        Check(ReferenceEquals(runtime.GetGlobal("first_offmap_mob").Value, first.Value),
+            "Post-startup allocation replaced the retained mob.");
+
+        using var otherSession = new DmStartupSession(StartupProject(artifact, globalInitializer: "test_offmap_dynamic",
+            worldInitializer: "test_dispatch_world"));
+        Check(otherSession.Advance() is null, "A second session published during globals.");
+        var other = otherSession.Advance() ?? throw new Exception("Second world did not publish.");
+        var owned = (DmObject)other.GetGlobal("first_offmap_mob").Value!;
+        void Membership(DmValue value, float expectedValue) {
+            other.InvokeGlobal("test_offmap_membership", value);
+            var pair = (DmList)other.GetGlobal("offmap_membership_result").Value!;
+            Check(pair.Values.Count == 2 && pair.Values.All(v => v.Value is float n && n == expectedValue),
+                "World and world.contents membership must produce the same numeric boolean.");
+        }
+        Membership(new DmValue(owned), 1);
+        other.InvokeGlobal("test_istype_allocate");
+        foreach (var value in new DmValue[] { DmValue.Null, 1, "text", new(new DmList()), new(new DmResource("semantics.dm")),
+            owned.Variables["type"], new(other.World), other.GetGlobal("istype_result") })
+            Membership(value, 0);
+        var lastResult = other.GetGlobal("offmap_membership_result");
+        Throws(() => other.InvokeGlobal("test_offmap_membership", first), "does not belong to this world");
+        foreach (var invalid in new DmValue[] { new(new DmAssocList()), new(new DmObject(owned.TypeId, owned.TypePath)),
+            new(new DmTypeReference(int.MaxValue, owned.TypePath)), new(new object()) })
+            Throws(() => other.InvokeGlobal("test_offmap_membership", invalid), "membership");
+        Check(ReferenceEquals(other.GetGlobal("offmap_membership_result").Value, lastResult.Value),
+            "A rejected membership test assigned a result.");
+    }));
+    tests.Add(($"null-location construction faults and exhaustion close the owned startup session: {artifact}", () => {
+        foreach (var (proc, diagnostic, logs) in new[] {
+            ("test_offmap_abort", "world.tick_usage", 3),
+            ("test_offmap_budget", "Instruction budget exhausted", 3),
+            ("test_offmap_spawn", "spawn", 3),
+            ("test_offmap_sleep", "yield", 3),
+            ("test_offmap_nested", "nested", 3),
+            ("test_offmap_placed", "one positional null", 1),
+            ("test_offmap_extra_args", "one positional null", 0)
+        }) {
+            using var session = new DmStartupSession(StartupProject(artifact, globalInitializer: proc));
+            var error = StartupError<CompatibilityException>(() => session.Advance());
+            Check(error.Message.Contains(diagnostic, StringComparison.OrdinalIgnoreCase) &&
+                session.LogCount == logs && session.PendingThreads == 0, $"{proc}: {error.Message} (logs={session.LogCount}, pending={session.PendingThreads})");
+            if (proc == "test_offmap_budget")
+                Check(session.GlobalWork is { Remaining: 0 }, "Constructor spin escaped its cumulative budget.");
+            StartupError<InvalidOperationException>(() => session.Advance());
+        }
+    }));
+    tests.Add(($"null-location construction rejects unverified defaults and empty hooks before New: {artifact}", () => {
+        foreach (var invalidHook in new[] { false, true }) {
+            var project = StartupProject(artifact, globalInitializer: "test_offmap_startup", configure: json => {
+                if (invalidHook) {
+                    var owner = TypeId(json, "/mob/nullspace_probe/opaque/child");
+                    var hook = json["Procs"]!.AsArray().Single(p => p!["Name"]!.GetValue<string>() == "New" &&
+                        p["OwningTypeId"]?.GetValue<int>() == owner)!;
+                    hook["Bytecode"] = "";
+                } else {
+                    var owner = TypeId(json, "/mob/nullspace_probe/opaque");
+                    json["Types"]![owner]!["Variables"]!["opacity"] = 2;
+                }
+            });
+            using var session = new DmStartupSession(project);
+            Throws(() => session.Advance(), invalidHook ? "unverified empty" : "zero or one opacity");
+            Check(session.LogCount == 0 && session.PendingThreads == 0, "Invalid construction ran a gameplay callback.");
+            StartupError<InvalidOperationException>(() => session.Advance());
+        }
+    }));
+    tests.Add(($"cancelling a parked mob constructor closes its world before publication: {artifact}", () => {
+        var project = StartupProject(artifact, globalInitializer: "test_offmap_startup", worldInitializer: "test_dispatch_world");
+        using var token = new CancellationTokenSource();
+        using var session = new DmStartupSession(project, cancellationToken: token.Token);
+        for (var i = 0; session.LogCount == 0; i++)
+            Check(i < 1000 && !session.AdvanceGlobals(1), "Constructor did not reach its cancellable prefix.");
+        token.Cancel();
+        StartupError<OperationCanceledException>(() => session.Advance());
+        StartupError<InvalidOperationException>(() => session.Advance());
+        Check(session.LogCount == 1 && session.PendingThreads == 0, "Cancelled constructor resumed after its observed prefix.");
+
+        var direct = new DmRuntime(project);
+        Throws(direct.Boot, "native/atom type");
+        Check(direct.Logs.Count == 0 && direct.GetGlobal("first_offmap_mob").IsNull,
+            "Direct Boot allowed a partial null-location constructor.");
+        using var wrongPhase = new DmStartupSession(StartupProject(artifact, globalInitializer: "test_dispatch_world",
+            worldInitializer: "test_offmap_startup"));
+        Check(wrongPhase.Advance() is null, "Successful globals published before world.New.");
+        Throws(() => wrongPhase.Advance(), "native/atom type");
+        StartupError<InvalidOperationException>(() => wrongPhase.Advance());
     }));
 }
 

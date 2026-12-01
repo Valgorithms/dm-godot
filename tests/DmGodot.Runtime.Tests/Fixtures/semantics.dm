@@ -656,3 +656,92 @@ var/istype_result
 
 /proc/test_istype_allocate()
     istype_result = new /datum/type_elsewhere
+
+var/mob/nullspace_probe/first_offmap_mob
+var/mob/nullspace_probe/second_offmap_mob
+var/offmap_failure
+var/list/offmap_membership_result
+
+/mob/nullspace_probe
+    var/list/marker = list(0)
+    var/const/stable = 11
+    New(location)
+        report_offmap_mob("parent", src)
+        ..()
+
+/mob/nullspace_probe/opaque
+    opacity = 1
+
+/mob/nullspace_probe/opaque/child
+    New(location)
+        report_offmap_mob("child", src)
+        ..()
+        report_offmap_mob("returned", src)
+        if(offmap_failure == "fault")
+            test_world_tick_usage()
+        if(offmap_failure == "spin")
+            test_dispatch_spin()
+        if(offmap_failure == "spawn")
+            spawn(1)
+                world << "deferred constructor"
+        if(offmap_failure == "sleep")
+            sleep(1)
+        if(offmap_failure == "nested")
+            new /datum/init_marker
+
+/proc/report_offmap_mob(phase, mob/nullspace_probe/subject)
+    world << "[phase] [subject.loc == null] [subject.x] [subject.y] [subject.z] [subject in world] [subject in world.contents] [subject.opacity] [subject.marker[1]]"
+
+/proc/test_offmap_startup()
+    first_offmap_mob = new /mob/nullspace_probe/opaque/child()
+    second_offmap_mob = new /mob/nullspace_probe(null)
+    first_offmap_mob.marker[1] = 7
+
+/proc/test_offmap_after()
+    report_offmap_mob("first", first_offmap_mob)
+    report_offmap_mob("second", second_offmap_mob)
+
+/proc/test_offmap_membership(value)
+    offmap_membership_result = list((value in world), (value in world.contents))
+
+/proc/test_offmap_failure(mode)
+    offmap_failure = mode
+    first_offmap_mob = new /mob/nullspace_probe/opaque/child()
+
+/proc/test_offmap_abort()
+    test_offmap_failure("fault")
+
+/proc/test_offmap_budget()
+    test_offmap_failure("spin")
+
+/proc/test_offmap_spawn()
+    test_offmap_failure("spawn")
+
+/proc/test_offmap_sleep()
+    test_offmap_failure("sleep")
+
+/proc/test_offmap_nested()
+    test_offmap_failure("nested")
+
+/proc/test_offmap_placed()
+    var/mob/nullspace_probe/location = new
+    new /mob/nullspace_probe(location)
+
+/proc/test_offmap_extra_args()
+    new /mob/nullspace_probe(null, 2)
+
+/proc/test_offmap_set_opacity(value)
+    first_offmap_mob.opacity = value
+
+/proc/test_offmap_set_loc()
+    first_offmap_mob.loc = second_offmap_mob
+
+/proc/test_offmap_read_contents()
+    world << first_offmap_mob.contents
+
+/proc/test_offmap_dynamic()
+    var/kind = /mob/nullspace_probe
+    first_offmap_mob = new kind(null)
+
+/proc/test_offmap_write_const(target)
+    target:stable = 12

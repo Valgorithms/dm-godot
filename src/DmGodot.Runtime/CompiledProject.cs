@@ -40,6 +40,7 @@ public sealed class CompiledProject {
             for (int? current = i; current is not null; current = data.Types[current.Value].Parent) {
                 if (current < 0 || current >= data.Types.Length || !seen.Add(current.Value))
                     throw new CompatibilityException($"Invalid or cyclic type parent for type {i}.");
+                if (data.Types[current.Value].Path == "/mob") data.Types[i].IsMobSubtype = true;
             }
             var type = data.Types[i];
             if (type.Path == "/matrix") MatrixTypeId = i;
@@ -299,6 +300,7 @@ internal sealed class TypeChildIndex(TypeDefinition[] types) {
 
 internal sealed class TypeDefinition {
     // Derived runtime metadata. These internal fields are absent from the JSON contract.
+    internal bool IsMobSubtype;
     internal int FirstChildId = -1;
     internal int NextSiblingId = -1;
     public required string Path { get; init; }

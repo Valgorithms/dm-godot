@@ -202,6 +202,22 @@ revision and opcode hash are checked separately by the build tooling and loader.
   constructor results are discarded and creation returns the allocated object. Normal
   sleeping constructors suspend their caller; `waitfor=0` constructors detach at yield.
   Direct and type-reference creation support positional arguments.
+- During global initialization, an owned `DmStartupSession` can construct a mob
+  with zero arguments or one positional null. The runtime registers its identity
+  and inherited opacity before executing its type initializer, then calls `New`
+  with the original argument count. The same mob has a null `loc` and `client`,
+  zero coordinates, and belongs to `world` and `world.contents` throughout
+  `New` and after construction. Both membership expressions use the runtime
+  registry. Reading `world.contents` as a list still raises an error.
+  Declared opacity accepts 0 or 1. Assigning a finite number to `opacity`
+  sets it to 0 for zero and 1 otherwise, independently on each mob.
+  Prototype construction, callback frames, registry growth and field access
+  consume the existing work allowance. A failed or cancelled session discards
+  the entire candidate world, including references stored in DM globals.
+  Nested object construction, spawning and yielding during these callbacks
+  raise compatibility errors. Located mobs, dynamic mob creation after global
+  initialization, and creation through the unowned `DmRuntime.Boot()` entry
+  point remain outside this subset.
 - Dispatches positional instance-method calls against the receiver\'s actual type,
   preserving receiver `src`, inherited `usr`, overrides/super calls and cooperative
   suspension. Missing/null/non-object/native calls fail explicitly. Dynamic `call()`,
@@ -280,8 +296,8 @@ the host's initial avatar/movement protocol does not execute DM Login, Move,
 Enter/Exit, or collision callbacks. Executable world/turf type
 initializers and area/movable initializers outside the local-literal subset, sparse/overlapping maps, unsupported map entity overrides and all map area overrides are rejected
 rather than silently ignored. Static identities are eagerly allocated before New;
-contents/type enumeration and dynamic atom creation remain unavailable, so this
-slice does not claim general construction timing parity. The default area is retained
+contents/type enumeration remains unavailable. Dynamic atom creation is limited
+to null-location mobs during owned global initialization. The default area is retained
 and receives New even when no cell uses it, provided the map has at least one z level. Static loc links are readable (movable to turf, turf to area, area to null).
 Single-z area coordinates use the lowest turf by y, then x; coordinate reads on areas
 spanning multiple z levels fail explicitly because pinned upstream cross-z cache behavior
@@ -382,10 +398,12 @@ unsupported. Unsupported override diagnostics include type, field and value
 category without printing user values.
 
 Instance variable storage shares immutable, eagerly validated type defaults until
-the first instance write or public Variables access. Either event creates the full
+the first ordinary field write or public Variables access. Either event creates the full
 independent ordinal dictionary in the existing key order. The public getter returns
-the same mutable Dictionary thereafter; host Remove/Clear/Add and DM writes share
-that dictionary without restoring removed defaults or metadata. Initializer-created
+the same mutable Dictionary thereafter. Host Remove/Clear/Add and DM writes to
+ordinary fields share that dictionary without restoring removed defaults or
+metadata. Native fields such as null-location mob opacity and coordinates use
+their runtime state when read through DM. Initializer-created
 lists remain per-instance. This defers copies for untouched objects, not validation
 or initializer execution, and fully exposing all dictionaries pays the copy cost.
 

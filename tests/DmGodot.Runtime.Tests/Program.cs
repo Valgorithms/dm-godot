@@ -2857,6 +2857,116 @@ foreach (var artifact in new[] { alistPath, alistOptimizedPath }) {
 var entityOverridePath = args.Length > 11 ? args[11] : "build/entity-overrides.json";
 var entityOverrideOptimizedPath = args.Length > 12 ? args[12] : "build/entity-overrides-optimized.json";
 foreach (var artifact in new[] { entityOverridePath, entityOverrideOptimizedPath }) {
+
+    tests.Add(($"native atom predicates classify retained map objects and compiled subtypes: {artifact}", () => {
+        var json = JsonNode.Parse(File.ReadAllText(artifact))!;
+        var runtime = new DmRuntime(CompiledProject.Parse(json.ToJsonString()));
+        runtime.Boot();
+
+        DmValue ObjectOf(string path) => new(new DmObject(TypeId(json, path), path));
+        void Results(DmValue value, params float[] expected) {
+            runtime.InvokeGlobal("test_atom_predicates", value);
+            var result = (DmList)runtime.GetGlobal("predicate_result").Value!;
+            Check(result.Values.Count == expected.Length, "Unexpected native predicate result count.");
+            for (var i = 0; i < expected.Length; i++)
+                Check(result.Values[i].Value is float n && n == expected[i],
+                    $"Predicate {i} returned the wrong numeric result for {value.Value?.GetType().Name}.");
+        }
+
+        var cell = runtime.MapCells.First(c => c.Entities.Count != 0);
+        var placed = cell.Entities[0];
+        // Result order follows the DM fixture: turf, area, mob, obj, loc, movable.
+        Results(new DmValue(cell.Turf), 1, 0, 0, 0, 1, 0);
+        Results(new DmValue(cell.Area), 0, 1, 0, 0, 1, 0);
+        Results(new DmValue(placed), 0, 0, 0, 1, 1, 1);
+        runtime.InvokeGlobal("test_turf_location", new DmValue(placed));
+        Check(runtime.GetGlobal("predicate_result").Value is 1f, "isturf did not recognize a movable's actual location.");
+        Results(ObjectOf("/mob"), 0, 0, 1, 0, 1, 1);
+        Results(ObjectOf("/atom/movable/predicate_standalone"), 0, 0, 0, 1, 1, 1);
+        Results(ObjectOf("/datum/predicate_redirected"), 0, 0, 0, 1, 1, 1);
+        foreach (var other in new DmValue[] { DmValue.Null, 1, "/turf", new(new DmList()), new(new DmAssocList()),
+                 new(new DmResource("icons/sign.dmi")), new(runtime.World),
+                 ObjectOf("/datum"), new(new DmTypeReference(TypeId(json, "/turf"), "/turf")) })
+            Results(other, 0, 0, 0, 0, 0, 0);
+    }));
+    tests.Add(($"native atom predicate limits and invalid identities precede assignment: {artifact}", () => {
+        var json = JsonNode.Parse(File.ReadAllText(artifact))!;
+        json["Maps"] = new JsonArray();
+        var types = json["Types"]!.AsArray();
+        var parent = TypeId(json, "/turf");
+        for (int i = 0; i < 192; i++) {
+            types.Add(new JsonObject { ["Path"] = $"/turf/check_{i}", ["Parent"] = parent });
+            parent = types.Count - 1;
+        }
+        var widePath = "/turf/" + new string('x', 512);
+        var wideId = types.Count;
+        types.Add(new JsonObject { ["Path"] = widePath, ["Parent"] = TypeId(json, "/turf") });
+        var runtime = new DmRuntime(CompiledProject.Parse(json.ToJsonString())) { InstructionBudget = 80 };
+        runtime.Boot();
+        void Reject(DmValue value, string reason) {
+            Throws(() => runtime.InvokeGlobal("test_turf_predicate", value), reason);
+            Check(runtime.GetGlobal("predicate_result").Value is 17f, "Failed predicate changed its destination.");
+        }
+        Reject(new DmValue(new DmObject(parent, "/turf/check_191")), "budget exhausted during isturf");
+        Reject(new DmValue(new DmObject(wideId, widePath)), "budget exhausted during isturf");
+        Reject(new DmValue(new DmObject(-1, "/turf")), "identity");
+        Reject(new DmValue(new DmObject(TypeId(json, "/turf"), "/area")), "identity");
+        Reject(new DmValue(new DmTypeReference(int.MaxValue, "/turf")), "identity");
+        Reject(new DmValue(new DmTypeReference(TypeId(json, "/turf"), "/area")), "identity");
+        Reject(new DmValue(new object()), "not implemented");
+        Reject(new DmValue(new DmObject(TypeId(json, "/atom"), "/atom")), "not implemented");
+        runtime.InvokeGlobal("test_turf_predicate", DmValue.Null);
+        Check(runtime.GetGlobal("predicate_result").Value is 0f, "A fresh call did not recover after rejection.");
+    }));
+    tests.Add(($"atom predicate calls require a single positional argument: {artifact}", () => {
+        var json = JsonNode.Parse(File.ReadAllText(artifact))!;
+        json["Maps"] = new JsonArray();
+        var proc = json["Procs"]!.AsArray().Single(p => p!["Name"]!.GetValue<string>() == "test_turf_predicate")!;
+        var code = Convert.FromBase64String(proc["Bytecode"]!.GetValue<string>());
+        Check(code[3] == (byte)DreamProcOpcode.Call && code[4] == 11 && code[9] == 1 && BitConverter.ToInt32(code, 10) == 1,
+            "The pinned unary fixture did not compile to a one-argument global Call.");
+        var id = BitConverter.ToInt32(code, 5);
+        Check(json["Procs"]![id]!["Name"]!.GetValue<string>() == "isturf", "Fixture Call selected a different global.");
+        foreach (var (mode, count) in new[] { (0, 0), (4, 0), (1, int.MaxValue) }) {
+            var invalid = (byte[])code.Clone();
+            invalid[9] = (byte)mode;
+            BitConverter.GetBytes(count).CopyTo(invalid, 10);
+            proc["Bytecode"] = Convert.ToBase64String(invalid);
+            var runtime = new DmRuntime(CompiledProject.Parse(json.ToJsonString()));
+            runtime.Boot();
+            Throws(() => runtime.InvokeGlobal("test_turf_predicate", DmValue.Null), "one positional");
+            Throws(() => runtime.InvokeGlobal("test_turf_predicate_pair", DmValue.Null, DmValue.Null), "one positional");
+            Check(runtime.GetGlobal("predicate_result").Value is 17f, "An invalid native call assigned a result.");
+        }
+    }));
+    tests.Add(($"atom predicates recognize only the pinned native global declaration: {artifact}", () => {
+        foreach (var alteration in new[] { "source", "arguments", "owner", "unlisted", "duplicate", "executable" }) {
+            var json = JsonNode.Parse(File.ReadAllText(artifact))!;
+            json["Maps"] = new JsonArray();
+            var procs = json["Procs"]!.AsArray();
+            var proc = procs.Single(p => p!["Name"]!.GetValue<string>() == "isturf")!;
+            var globals = json["GlobalProcs"]!.AsArray();
+            var id = procs.IndexOf(proc);
+            switch (alteration) {
+                case "source": proc["SourceInfo"] = new JsonArray(new JsonObject { ["Offset"] = 0, ["Line"] = 1 }); break;
+                case "arguments": proc["Arguments"]![0]!["Name"] = "different"; break;
+                case "owner": proc["OwningTypeId"] = TypeId(json, "/datum/predicate_plain"); break;
+                case "unlisted": globals.RemoveAt(globals.Select(v => v!.GetValue<int>()).ToList().IndexOf(id)); break;
+                case "duplicate": globals.Add(procs.Count); procs.Add(proc.DeepClone()); break;
+                case "executable": proc["Bytecode"] = Convert.ToBase64String([(byte)DreamProcOpcode.ReturnFloat, .. BitConverter.GetBytes(37f)]); break;
+            }
+            var runtime = new DmRuntime(CompiledProject.Parse(json.ToJsonString()));
+            runtime.Boot();
+            if (alteration == "executable") {
+                runtime.InvokeGlobal("test_turf_predicate", DmValue.Null);
+                Check(runtime.GetGlobal("predicate_result").Value is 37f, "Native binding intercepted executable game code.");
+            } else {
+                Throws(() => runtime.InvokeGlobal("test_turf_predicate", DmValue.Null), "not implemented");
+                Check(runtime.GetGlobal("predicate_result").Value is 17f, "Unbound empty stub silently assigned a result.");
+            }
+        }
+    }));
+
     JsonNode OffsetMap() {
         var json = JsonNode.Parse(File.ReadAllText(artifact))!;
         var map = json["Maps"]![0]!;

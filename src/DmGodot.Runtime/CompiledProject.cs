@@ -17,6 +17,11 @@ public sealed class CompiledProject {
     public int TypeCount => Data.Types.Length;
     public int ProcedureCount => Data.Procs.Length;
     internal int MatrixTypeId { get; } = -1;
+    private readonly HashSet<int> _nativeAtomPredicates = [];
+    internal static bool IsAtomPredicateName(string name) =>
+        name is "isarea" or "isturf" or "ismob" or "isobj" or "isloc" or "ismovable";
+    internal bool IsBoundAtomPredicate(int id) => _nativeAtomPredicates.Contains(id);
+
     internal int NativeMatrixProcId { get; } = -1;
     public string SourcePath { get; }
 
@@ -41,10 +46,21 @@ public sealed class CompiledProject {
             foreach (var id in (type.Procs ?? []).SelectMany(p => p).Concat(type.InitProc is int init ? [init] : []))
                 CheckProc(id);
         }
+        Dictionary<string, int> predicateIds = new(StringComparer.Ordinal);
         var sawMatrix = false;
         foreach (var id in data.GlobalProcs ?? []) {
             CheckProc(id);
             var proc = data.Procs[id];
+            if (IsAtomPredicateName(proc.Name)) {
+                // A duplicate declaration invalidates the binding, even if one slot
+                // has the native signature. Executable replacements still run as DM.
+                if (!predicateIds.TryAdd(proc.Name, id))
+                    _nativeAtomPredicates.Remove(predicateIds[proc.Name]);
+                else if (data.Types[0].Path == "/" && proc.OwningTypeId == 0 &&
+                         proc.Bytecode is { Length: 0 } && proc.SourceInfo is { Length: 0 } &&
+                         proc.Attributes == 0 && proc.MaxVariableId == 0 && proc.Arguments is [{ Name: "Loc1" }])
+                    _nativeAtomPredicates.Add(id);
+            }
             if (proc.Name != "matrix") continue;
             // An executable, ambiguous or differently shaped declaration is not the pinned native.
             NativeMatrixProcId = !sawMatrix && data.Types[0].Path == "/" && proc.OwningTypeId == 0 &&

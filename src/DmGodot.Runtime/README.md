@@ -157,6 +157,14 @@ revision and opcode hash are checked separately by the build tooling and loader.
   and paths must agree with the project. Checking each parent and comparing
   independently supplied path text consume the instruction budget.
   Other candidate and target forms raise a compatibility error.
+- The global `isturf`, `isarea`, `ismob`, `isobj`, `isloc` and `ismovable`
+  predicates accept one positional value and return numeric 1 or 0. They
+  follow compiled parent IDs and charge for each parent visited. A movable
+  outside the mob hierarchy satisfies `isobj` even if it has no `/obj`
+  ancestor. Null, numbers, text, type paths, resources, lists, ordinary datums
+  and the world return 0. Bare atoms and additional argument forms raise
+  compatibility errors. BYOND can skip later argument expressions in a
+  multi-argument predicate, which the generic global call cannot reproduce.
 - An ordinary list in an argument, local or global variable supports `+=` with
   a single datum object, including a mob. Each append adds one positional entry.
   Repeated references appear in order and keep their existing associations.

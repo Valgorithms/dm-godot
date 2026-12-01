@@ -222,3 +222,23 @@ var/constructed_icon = 17
 
 /proc/compare_constructed_icons(a, b)
     constructed_icon = (a == b)
+
+var/predicate_result = 17
+
+/datum/predicate_plain
+
+/datum/predicate_redirected
+    parent_type = /obj
+/atom/movable/predicate_standalone
+
+/proc/test_atom_predicates(candidate)
+    predicate_result = list(isturf(candidate), isarea(candidate), ismob(candidate), isobj(candidate), isloc(candidate), ismovable(candidate))
+
+/proc/test_turf_predicate(candidate)
+    predicate_result = isturf(candidate)
+
+/proc/test_turf_location(atom/movable/value)
+    predicate_result = isturf(value.loc)
+
+/proc/test_turf_predicate_pair(first, second)
+    predicate_result = isturf(first, second)

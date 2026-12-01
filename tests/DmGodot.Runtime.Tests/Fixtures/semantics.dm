@@ -976,6 +976,11 @@ var/rand_result = "untouched"
 /proc/test_rand_bounds(low, high)
     rand_result = rand(low, high)
 
+/proc/test_rand_master()
+    var/generated = rand(1, 1e9)
+    rand_seed(generated)
+    rand_result = list(generated, rand(1, 9), rand(1, 1e9), rand(0, 16777215))
+
 /proc/test_rand_hud()
     rand_result = "[rand(1,9)] moderate"
 

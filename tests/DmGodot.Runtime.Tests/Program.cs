@@ -5441,6 +5441,56 @@ foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
         }
     }));
 
+    tests.Add(($"Civ13 master can draw a wide seed and reseed its stream in DM: {artifact}", () => {
+        var runtime = RandomRuntime(RandomProject());
+        // Generated seed followed by three post-reset draws on Linux BYOND 516.1688.
+        foreach (var (seed, generated, small, wide, next) in new[] {
+            (42, 374540096, 5, 313337504, 14429958), (5489, 814723648, 2, 78645944, 9938512),
+            (16777218, 252558768, 1, 293779424, 5329140), (-16777218, 107860920, 3, 877098560, 1099112),
+            (1000000000, 841727488, 5, 632561920, 5031013), (-1000000000, 966190976, 8, 969728128, 10876692)
+        }) {
+            Seed(runtime, seed);
+            runtime.InvokeGlobal("test_rand_master");
+            var observed = ((DmList)runtime.GetGlobal("rand_result").Value!).Values;
+            Check(observed.SequenceEqual(new DmValue[] { generated, small, wide, next }),
+                $"Native master initialization differed for seed {seed}.");
+        }
+    }));
+
+    tests.Add(($"wide rand preserves native float rounding and one-word stream position: {artifact}", () => {
+        var runtime = RandomRuntime(RandomProject());
+        // Ordinals and results are independent native measurements. These cases distinguish
+        // width, product and final-sum rounding at large positive and negative offsets.
+        foreach (var (low, high, ordinal, wanted) in new[] {
+            (1, 1000000000, 625, 25350692), (0, 1000000000, 625, 25350690),
+            (16777212, 16777220, 1, 16777214), (999999936, 1000000000, 83, 999999936),
+            (-1000000000, 1000000000, 1, -250919808), (-33, 1000000000, 4, 183434768)
+        }) {
+            Seed(runtime, 42);
+            for (var i = 1; i < ordinal; i++) Draw(runtime, 1, 9);
+            Check(Draw(runtime, low, high) == wanted, $"Unexpected draw {ordinal} for bounds {low},{high}.");
+        }
+        foreach (var (seed, ordinal, wanted, following) in new[] {
+            (1308, 6565, 1, 1309551), (293, 8198, 999999936, 12130025)
+        }) {
+            Seed(runtime, seed);
+            for (var i = 1; i < ordinal; i++) Draw(runtime, 1, 9);
+            Check(Draw(runtime, 1, 1000000000) == wanted && Draw(runtime, 0, 16777215) == following,
+                $"Native minimum/maximum 24-bit fraction changed at seed {seed}, draw {ordinal}.");
+        }
+
+        // At this precision the second result lies outside the two identical arguments.
+        // Read the raw DM value so the ordinary small-range invariant cannot hide it.
+        foreach (var (bound, observedSecond) in new[] { (16777218, 16777220), (-16777218, -16777216) }) {
+            Seed(runtime, 42);
+            runtime.InvokeGlobal("test_rand_bounds", bound, bound);
+            Check(runtime.GetGlobal("rand_result").Value is float first && first == bound, "First wide singleton differed.");
+            runtime.InvokeGlobal("test_rand_bounds", bound, bound);
+            Check(runtime.GetGlobal("rand_result").Value is float second && second == observedSecond &&
+                Draw(runtime, 1, 9) == 9, "Rounded singleton result or subsequent stream position changed.");
+        }
+    }));
+
     foreach (var native in new[] { "rand", "rand_seed" }) {
         tests.Add(($"only the native {native} declaration selects random handling: {artifact}", () => {
             foreach (var alteration in new[] { "exact", "source", "formals", "typed", "owner", "attributes", "unlisted", "duplicate", "executable" }) {
@@ -5491,13 +5541,14 @@ foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
         var runtime = RandomRuntime(RandomProject());
         Seed(runtime, 42);
         foreach (var (low, high) in new (DmValue, DmValue)[] {
-            (-32769, 0), (0, 32768), (9, 1), (1.5f, 9), (1, float.NaN),
+            (MathF.BitDecrement(-1e9f), 0), (0, MathF.BitIncrement(1e9f)), (9, 1), (1.5f, 9), (1, float.NaN),
             (float.NegativeInfinity, 9), (DmValue.Null, 9), (1, "9")
         }) {
             var error = StartupError<CompatibilityException>(() => runtime.InvokeGlobal("test_rand_bounds", low, high));
             Check(error.Message.StartsWith("rand", StringComparison.OrdinalIgnoreCase), "Expected a rand operand diagnostic.");
         }
-        foreach (var invalid in new DmValue[] { DmValue.Null, "42", 1.5f, float.PositiveInfinity, 16777218, -16777218 }) {
+        foreach (var invalid in new DmValue[] { DmValue.Null, "42", 1.5f, float.PositiveInfinity,
+            MathF.BitIncrement(1e9f), MathF.BitDecrement(-1e9f) }) {
             var error = StartupError<CompatibilityException>(() => runtime.InvokeGlobal("test_rand_seed", invalid));
             Check(error.Message.StartsWith("rand", StringComparison.OrdinalIgnoreCase), "Expected a seed operand diagnostic.");
         }
@@ -5538,6 +5589,8 @@ foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
         Seed(warm, 42);
         Throws(() => warm.InvokeGlobal("test_rand_named", 1, 9), "budget exhausted during rand");
         Throws(() => warm.InvokeGlobal("test_rand_one", 17), "budget exhausted during rand_seed");
+        Throws(() => warm.InvokeGlobal("test_rand_named", 1, 1e9f), "budget exhausted during rand");
+        Throws(() => warm.InvokeGlobal("test_rand_one", 374540096), "budget exhausted during rand_seed");
         Check(warm.GetGlobal("rand_result").Value is "untouched" && Draw(warm, 1, 9) == 4 && Draw(warm, 1, 9) == 8,
             "A rejected draw or reseed changed the result or original sequence.");
 

@@ -288,20 +288,25 @@ revision and opcode hash are checked separately by the build tooling and loader.
   named arguments, `arglist` and safe-navigation instructions remain outside this slice.
 - Implements nested `sleep()`, `spawn()` with copied local bindings and shared
   list/object references, and `set waitfor = 0` detachment on actual suspension.
-- `rand(low, high)` accepts two positional integers from −32,768 through
-  32,767, with `low <= high`. Both endpoints are possible. A singleton range
-  returns that value and advances the stream by one draw. Each runtime owns
-  its random state. A `rand_seed(seed)` statement resets that stream, so
-  repeating the same seed and call order reproduces the same results. Seeds
-  must be integral and between −16,777,216 and 16,777,216 inclusive.
-  First use without an explicit seed initializes the stream from the clock.
-  The runtime reserves work before initializing, resetting or advancing it.
-  Each draw uses the upper 24 bits of one MT19937 word to form a fraction,
-  multiplies it by the inclusive range width in single precision, truncates
-  the product and adds the lower endpoint. Differential fixtures compare
-  seeded values against Linux BYOND 516.1688, including cases where using
-  all 32 bits changes the result by one. BYOND documents that sequences
-  can vary by system.
+- `rand(low, high)` accepts two ordered positional DM numbers with integral
+  values between −1,000,000,000 and 1,000,000,000 inclusive. Each draw
+  consumes one MT19937 word, including when both arguments are equal.
+  Within signed 16-bit bounds both endpoints are reachable and equal bounds
+  return that value.
+  The upper 24 bits of the word give a fraction in [0, 1). The runtime
+  computes the width as `(high + 1f) - low` and multiplies it by the fraction,
+  rounding each operation to binary32. It truncates the product, adds the
+  lower bound as an integer, then rounds the result to a DM number.
+  For wide ranges these rounding steps affect which values occur. With
+  `rand(1, 1000000000)` the largest result is 999,999,936. Even equal bounds
+  can round differently. On Linux BYOND 516.1688, the second draw after
+  `rand_seed(42)` with both bounds set to 16,777,218 returns 16,777,220.
+  A positional `rand_seed(seed)` statement accepts the same integral domain
+  and resets the runtime's own stream. Repeating the seed and call order
+  reproduces the measured native sequences. First use without an explicit
+  seed initializes the stream from the clock. The runtime reserves work
+  before initializing, reseeding or advancing the stream. BYOND documents
+  that sequences can vary by system.
   [MT19937 specification](https://eel.is/c++draft/rand.eng.mers) ·
   [BYOND seed reference](https://secure.byond.com/docs/ref/#/proc/rand_seed)
 - Provides deterministic virtual decisecond time; equal-time continuations are

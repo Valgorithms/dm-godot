@@ -1174,6 +1174,17 @@ public sealed partial class DmRuntime {
                             frame.Push(new DmValue(NewMatrix(Arguments(frame, mode, count))));
                             break;
                         }
+                        if (reference.Kind == 11 && Data.Procs[reference.Value] is var global &&
+                            global.Bytecode is not { Length: > 0 } && CompiledProject.IsAtomPredicateName(global.Name)) {
+                            if (!Project.IsBoundAtomPredicate(reference.Value))
+                                throw new CompatibilityException($"Unrecognized native declaration for '{global.Name}' is not implemented.");
+                            var mode = frame.Reader.Byte();
+                            var count = frame.Reader.Int();
+                            if (mode != 1 || count != 1)
+                                throw new CompatibilityException($"{global.Name} requires one positional argument.");
+                            frame.Push(MatchesAtomPredicate(global.Name, frame.Pop()) ? 1 : 0);
+                            break;
+                        }
                         var args = Arguments(frame);
                         Procedure? proc; DmObject? src = frame.Src;
                         switch (reference.Kind) {
@@ -1505,6 +1516,36 @@ public sealed partial class DmRuntime {
             if (path is "/list" or "/alist") break;
         }
         return false;
+    }
+
+    private bool MatchesAtomPredicate(string name, DmValue value) {
+        switch (value.Value) {
+            case null or float or string or DmList or DmAssocList or DmResource:
+                return false;
+            case DmTypeReference type:
+                if (!HasTypeIdentity(type.Id, type.Path, name))
+                    throw new CompatibilityException($"{name} has invalid type identity.");
+                return false;
+            case DmObject obj:
+                if (!HasTypeIdentity(obj.TypeId, obj.TypePath, name))
+                    throw new CompatibilityException($"{name} has invalid object type identity.");
+                for (int? current = obj.TypeId; current is int id; current = Data.Types[id].Parent) {
+                    ChargeWork(1, name);
+                    switch (Data.Types[id].Path) {
+                        case "/area": return name is "isarea" or "isloc";
+                        case "/turf": return name is "isturf" or "isloc";
+                        case "/mob": return name is "ismob" or "isloc" or "ismovable";
+                        // BYOND also classifies standalone non-mob /atom/movable instances as objects.
+                        case "/atom/movable": return name is "isobj" or "isloc" or "ismovable";
+                        case "/atom": throw new CompatibilityException($"{name} on a bare atom is not implemented.");
+                        case "/datum": return false;
+                        case "/world" when ReferenceEquals(obj, World): return false;
+                        case "/list" or "/alist": throw new CompatibilityException($"{name} has invalid list object identity.");
+                    }
+                }
+                break;
+        }
+        throw new CompatibilityException($"Operand for {name} is not implemented.");
     }
 
     private DmValue IsDatumInstanceOf(DmValue candidate, int targetId) {

@@ -1293,6 +1293,19 @@ public sealed partial class DmRuntime {
                     case DreamProcOpcode.CompareEquals: case DreamProcOpcode.CompareNotEquals: {
                         var equal = frame.Pop().Equals(frame.Pop()); frame.Push(equal == (opcode == DreamProcOpcode.CompareEquals) ? 1 : 0); break;
                     }
+                    case DreamProcOpcode.IsType: {
+                        if (frame.Pop().Value is not DmTypeReference target)
+                            throw new CompatibilityException("istype targets other than a datum type path are not implemented.");
+                        if (!HasTypeIdentity(target.Id, target.Path, "istype"))
+                            throw new CompatibilityException("istype has invalid target type identity.");
+                        frame.Push(IsDatumInstanceOf(frame.Pop(), target.Id));
+                        break;
+                    }
+                    case DreamProcOpcode.IsTypeDirect: {
+                        var targetId = frame.Reader.Int();
+                        frame.Push(IsDatumInstanceOf(frame.Pop(), targetId));
+                        break;
+                    }
                     case DreamProcOpcode.CompareLessThan: Compare(frame, (a, b) => a < b); break;
                     case DreamProcOpcode.CompareLessThanOrEqual: Compare(frame, (a, b) => a <= b); break;
                     case DreamProcOpcode.CompareGreaterThan: Compare(frame, (a, b) => a > b); break;
@@ -1465,29 +1478,57 @@ public sealed partial class DmRuntime {
         return new ListSnapshot(list?.Values.ToArray() ?? []);
     }
 
-    private void AppendObject(DmList list, DmValue item) {
-        void ChargeWork(long cost) {
-            _startupCancellation.ThrowIfCancellationRequested();
-            if (cost > _budget) throw new CompatibilityException("Instruction budget exhausted during list append.");
-            _budget -= (int)cost;
+    private void ChargeWork(long cost, string operation) {
+        _startupCancellation.ThrowIfCancellationRequested();
+        if (cost > _budget) throw new CompatibilityException($"Instruction budget exhausted during {operation}.");
+        _budget -= (int)cost;
+    }
+
+    private bool HasTypeIdentity(int id, string path, string operation) {
+        if ((uint)id >= (uint)Data.Types.Length) return false;
+        var canonical = Data.Types[id].Path;
+        if (ReferenceEquals(canonical, path)) return true;
+        if (canonical.Length != path?.Length) return false;
+        ChargeWork(canonical.Length, operation);
+        return string.Equals(canonical, path, StringComparison.Ordinal);
+    }
+
+    // Check the whole lineage even on an exact match: a host can supply a
+    // DmObject with an otherwise valid native list ID and path.
+    private bool HasDatumAncestry(int id, string operation, out bool matchesTarget, int targetId = -1) {
+        matchesTarget = false;
+        for (int? current = id; current is int typeId; current = Data.Types[typeId].Parent) {
+            ChargeWork(1, operation);
+            matchesTarget |= typeId == targetId;
+            var path = Data.Types[typeId].Path;
+            if (path == "/datum") return true;
+            if (path is "/list" or "/alist") break;
         }
+        return false;
+    }
+
+    private DmValue IsDatumInstanceOf(DmValue candidate, int targetId) {
+        if ((uint)targetId >= (uint)Data.Types.Length)
+            throw new CompatibilityException("istype has invalid target type identity.");
+        if (!HasDatumAncestry(targetId, "istype", out _))
+            throw new CompatibilityException("istype targets outside the datum hierarchy are not implemented.");
+        if (candidate.IsNull) return 0;
+        if (candidate.Value is not DmObject obj)
+            throw new CompatibilityException("istype candidates other than datum instances or null are not implemented.");
+        if (!HasTypeIdentity(obj.TypeId, obj.TypePath, "istype"))
+            throw new CompatibilityException("istype has invalid object type identity.");
+        if (!HasDatumAncestry(obj.TypeId, "istype", out var matches, targetId))
+            throw new CompatibilityException("istype object candidates outside the datum hierarchy are not implemented.");
+        return matches ? 1 : 0;
+    }
+
+    private void AppendObject(DmList list, DmValue item) {
         if (item.Value is not DmObject obj || (uint)obj.TypeId >= (uint)Data.Types.Length)
             throw new CompatibilityException("List append requires a single datum object.");
-        var path = Data.Types[obj.TypeId].Path;
-        if (!ReferenceEquals(path, obj.TypePath)) {
-            if (path.Length == obj.TypePath?.Length) ChargeWork(path.Length);
-            if (path != obj.TypePath) throw new CompatibilityException("List append has inconsistent object type identity.");
-        }
-        // Host arguments can wrap a native type in an ordinary DmObject.
-        // A list RHS has different semantics and cannot be treated as one datum.
-        for (int id = obj.TypeId; ; ) {
-            ChargeWork(1);
-            var type = Data.Types[id];
-            if (type.Path == "/datum") break;
-            if (type.Path is "/list" or "/alist" || type.Parent is not int parent)
-                throw new CompatibilityException("List append requires a single datum object.");
-            id = parent;
-        }
+        if (!HasTypeIdentity(obj.TypeId, obj.TypePath, "list append"))
+            throw new CompatibilityException("List append has inconsistent object type identity.");
+        if (!HasDatumAncestry(obj.TypeId, "list append", out _))
+            throw new CompatibilityException("List append requires a single datum object.");
 
         var values = list.Values;
         var capacity = values.Capacity;
@@ -1497,7 +1538,7 @@ public sealed partial class DmRuntime {
             capacity = (int)Math.Min(Array.MaxLength, Math.Max(4L, 2L * capacity));
             work += (long)capacity + values.Count; // Zero the new backing array and copy live slots.
         }
-        ChargeWork(work);
+        ChargeWork(work, "list append");
         ChargeListAllocation(1);
         if (capacity != values.Capacity) values.Capacity = capacity;
         values.Add(item);

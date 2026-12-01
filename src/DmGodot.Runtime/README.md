@@ -149,6 +149,14 @@ revision and opcode hash are checked separately by the build tooling and loader.
   Numeric list indices truncate toward zero; constructor writes may append exactly at
   length+1, but gaps and zero indices fail. Numeric replacement preserves existing
   associations, matching pinned upstream. This is not the distinct `alist` type.
+- `istype(value, type)` accepts a datum instance (including an atom) or null
+  and a compiled type path in the `/datum` hierarchy. Exact and inherited
+  matches return 1. Unrelated datum types and null return 0. Both the
+  stack-based and optimized literal-target opcodes follow the compiler's
+  parent IDs, including explicit `parent_type` overrides. Host-supplied IDs
+  and paths must agree with the project. Checking each parent and comparing
+  independently supplied path text consume the instruction budget.
+  Other candidate and target forms raise a compatibility error.
 - An ordinary list in an argument, local or global variable supports `+=` with
   a single datum object, including a mob. Each append adds one positional entry.
   Repeated references appear in order and keep their existing associations.

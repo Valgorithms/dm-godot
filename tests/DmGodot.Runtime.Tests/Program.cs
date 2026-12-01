@@ -1682,8 +1682,113 @@ foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
 }
 
 
+
+tests.Add(("optimized list AppendNoPush keeps the preceding stack value", () => {
+    // The pinned optimizer retains Append + Pop for the source fixture.
+    var json = JsonNode.Parse(File.ReadAllText(optimizedPath))!;
+    var proc = json["Procs"]!.AsArray().Single(p => p!["Name"]!.GetValue<string>() == "test_registry_argument")!;
+    var resultId = json["Globals"]!["Names"]!.AsArray().Select(n => n!.GetValue<string>()).ToList().IndexOf("registry_result");
+    Check(resultId >= 0, "Missing list append fixture result.");
+    byte[] code = [(byte)DreamProcOpcode.PushFloat, 0, 0, 128, 63, // 1, beneath the object to append
+        (byte)DreamProcOpcode.PushReferenceValue, 8, 1, (byte)DreamProcOpcode.AppendNoPush, 8, 0,
+        (byte)DreamProcOpcode.AssignNoPush, 10, .. BitConverter.GetBytes(resultId)];
+    proc["Bytecode"] = Convert.ToBase64String(code);
+    var runtime = new DmRuntime(CompiledProject.Parse(json.ToJsonString()));
+    runtime.Boot();
+    runtime.InvokeGlobal("test_storage_allocate");
+    var member = runtime.GetGlobal("storage_last");
+    var registry = new DmList();
+    runtime.InvokeGlobal("test_registry_argument", new DmValue(registry), member);
+    Check(runtime.GetGlobal("registry_result").Value is 1f && registry.Values.SequenceEqual(new[] { member }),
+        "AppendNoPush returned a stack value or failed to append to the original list.");
+}));
+
 foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
     DmList Positional(params DmValue[] values) { var list = new DmList(); list.Values.AddRange(values); return list; }
+    tests.Add(($"list append keeps duplicate datum references, expression identity and associations: {artifact}", () => {
+        var runtime = new DmRuntime(CompiledProject.Load(artifact));
+        runtime.Boot();
+        var registry = Positional("first");
+        runtime.InvokeGlobal("test_registry_constructor", new DmValue(registry));
+        var member = runtime.GetGlobal("registry_member");
+        Check(member.Value is DmObject { TypePath: "/datum/registry_member" } &&
+            ReferenceEquals(runtime.GetGlobal("registry_alias").Value, registry) &&
+            registry.Values.SequenceEqual(new DmValue[] { "first", member }),
+            "Constructor append did not register src through the existing list alias.");
+        registry.Associations[member] = "associated";
+        runtime.InvokeGlobal("test_registry_argument", new DmValue(registry), member);
+        Check(ReferenceEquals(runtime.GetGlobal("registry_result").Value, registry),
+            "A value-producing += returned a different list.");
+        runtime.InvokeGlobal("test_registry_local", new DmValue(registry), member);
+        Check(ReferenceEquals(runtime.GetGlobal("registry_result").Value, registry) &&
+            registry.Values.SequenceEqual(new DmValue[] { "first", member, member, member }) &&
+            registry.Associations.Count == 1 && registry.Get(member).Value is "associated",
+            "Appending an existing key changed list identity, duplicate order or the associated value.");
+    }));
+    tests.Add(($"list append rejects unsupported operands and indexed references without mutating the list: {artifact}", () => {
+        var json = JsonNode.Parse(File.ReadAllText(artifact))!;
+        var runtime = new DmRuntime(CompiledProject.Parse(json.ToJsonString()));
+        runtime.Boot();
+        runtime.InvokeGlobal("test_storage_allocate");
+        var member = runtime.GetGlobal("storage_last");
+        var registry = Positional(member);
+        registry.Associations[member] = 7;
+        var value = new DmValue(registry);
+        foreach (var other in new DmValue[] { DmValue.Null, 1, "key", new(new DmList()), new(new DmAssocList()),
+                 new(new DmObject(TypeId(json, "/list"), "/list")), new(new DmObject(-1, "/datum")) })
+            Throws(() => runtime.InvokeGlobal("test_registry_argument", value, other), "List append requires a single datum object");
+        var inconsistent = new DmValue(new DmObject(TypeId(json, "/datum"), "/datum/other"));
+        Throws(() => runtime.InvokeGlobal("test_registry_argument", value, inconsistent), "inconsistent object type identity");
+        Throws(() => runtime.InvokeGlobal("test_registry_argument", new DmValue(new DmAssocList()), member),
+            "Strict associative list append");
+        var indexed = Positional(value);
+        Throws(() => runtime.InvokeGlobal("test_registry_indexed", new DmValue(indexed), member), "compound");
+        Check(ReferenceEquals(indexed.Values[0].Value, registry) && registry.Values.SequenceEqual(new[] { member }) &&
+            registry.Associations.Count == 1 && registry.Get(member).Number == 7 && runtime.GetGlobal("registry_result").IsNull,
+            "A rejected append changed list contents, aliases or the destination.");
+        runtime.InvokeGlobal("test_registry_argument", "ab", "cd");
+        Check(runtime.GetGlobal("registry_result").Value is "abcd", "Text += changed.");
+        runtime.InvokeGlobal("test_registry_argument", 4, 7);
+        Check(runtime.GetGlobal("registry_result").Number == 11, "Numeric += changed.");
+    }));
+    tests.Add(($"list append charges a backing-array resize before mutation: {artifact}", () => {
+        var runtime = new DmRuntime(CompiledProject.Load(artifact)) { InstructionBudget = 100 };
+        runtime.Boot();
+        runtime.InvokeGlobal("test_storage_allocate");
+        var member = runtime.GetGlobal("storage_last");
+        var registry = Positional(Enumerable.Repeat(member, 128).ToArray());
+        registry.Values.Capacity = registry.Values.Count;
+        registry.Associations[member] = "payload";
+        Throws(() => runtime.InvokeGlobal("test_registry_argument", new DmValue(registry), member), "budget");
+        Check(registry.Values.Count == 128 && registry.Values.Capacity == 128 && registry.Values.All(v => v.Equals(member)) &&
+            registry.Associations.Count == 1 && registry.Get(member).Value is "payload" && runtime.GetGlobal("registry_result").IsNull,
+            "A rejected resize changed backing storage, list contents or the result.");
+        registry.Values.EnsureCapacity(129);
+        runtime.InvokeGlobal("test_registry_argument", new DmValue(registry), member);
+        Check(registry.Values.Count == 129 && registry.Values[^1].Equals(member) &&
+            ReferenceEquals(runtime.GetGlobal("registry_result").Value, registry), "Spare capacity did not avoid resize work.");
+    }));
+    tests.Add(($"list append reserves a logical slot before growing or using spare capacity: {artifact}", () => {
+        var runtime = new DmRuntime(CompiledProject.Load(artifact)) { InstructionBudget = 5_000_000 };
+        runtime.Boot();
+        runtime.InvokeGlobal("test_storage_allocate");
+        var member = runtime.GetGlobal("storage_last");
+        foreach (var capacity in new[] { 1, 2 }) {
+            var registry = Positional(member);
+            registry.Values.Capacity = capacity;
+            registry.Associations[member] = 7;
+            var previous = runtime.GetGlobal("registry_result");
+            // A one-dimensional DM list costs one list plus its positional slots.
+            Throws(() => runtime.InvokeGlobal("test_registry_reservation", new DmValue(registry), member, 99_999),
+                "List allocation budget");
+            Check(registry.Values.Capacity == capacity && registry.Values.SequenceEqual(new[] { member }) &&
+                registry.Get(member).Number == 7 && runtime.GetGlobal("registry_result").Equals(previous),
+                "An exhausted allocation budget changed the list or published a result.");
+            runtime.InvokeGlobal("test_registry_reservation", new DmValue(registry), member, 99_998);
+            Check(registry.Values.SequenceEqual(new[] { member, member }) &&
+                ReferenceEquals(runtime.GetGlobal("registry_result").Value, registry), "Append failed with exactly one logical slot.");
+        }
+    }));
     tests.Add(($"ordinary subtraction removes the last occurrence once per RHS entry: {artifact}", () => {
         var runtime = new DmRuntime(CompiledProject.Load(artifact)); runtime.Boot();
         DmList Subtract(DmList a, DmValue b) {

@@ -613,3 +613,32 @@ var/split_result
 /proc/test_dispatch_spin()
     while(TRUE)
         init_count += 1
+
+// Reduced version of Civ13's registration during New().
+var/list/registry
+var/list/registry_alias
+var/datum/registry_member/registry_member
+var/registry_result
+/datum/registry_member/New()
+    registry += src
+
+/proc/test_registry_constructor(list/source)
+    registry = source
+    registry_alias = registry
+    registry_member = new
+
+/proc/test_registry_argument(target, item)
+    registry_result = (target += item)
+
+/proc/test_registry_local(target, item)
+    var/list/local_registry = target
+    local_registry += item
+    registry_result = local_registry
+
+/proc/test_registry_indexed(list/holder, item)
+    holder[1] += item
+
+/proc/test_registry_reservation(list/target, item, slots)
+    var/list/reserved[slots]
+    if (reserved.len == slots)
+        registry_result = (target += item)

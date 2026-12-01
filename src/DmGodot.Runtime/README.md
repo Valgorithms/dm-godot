@@ -149,6 +149,12 @@ revision and opcode hash are checked separately by the build tooling and loader.
   Numeric list indices truncate toward zero; constructor writes may append exactly at
   length+1, but gaps and zero indices fail. Numeric replacement preserves existing
   associations, matching pinned upstream. This is not the distinct `alist` type.
+- An ordinary list in an argument, local or global variable supports `+=` with
+  a single datum object, including a mob. Each append adds one positional entry.
+  Repeated references appear in order and keep their existing associations.
+  The expression returns the same list and aliases see the mutation. Before
+  changing the list, the runtime charges one logical slot and the work to
+  validate the object, store the reference and grow the backing array if full.
 - Strict associative list literals (`alist`) use a separate reference-identity value.
   Every constructor pair is a dictionary entry, including null keys. Numeric keys are
   exact float32 values, never positional indices: zero, negative values, fractions,

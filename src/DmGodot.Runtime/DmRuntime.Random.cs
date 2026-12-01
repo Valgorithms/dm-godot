@@ -4,7 +4,7 @@ public sealed partial class DmRuntime {
     // MT19937 parameters and recurrence from the C++ specification
     // [rand.predef] and [rand.eng.mers]. Each runtime owns its stream.
     private const int RandomStateLength = 624;
-    private const int RandomSeedLimit = 1 << 24;
+    private const int RandomIntegerLimit = 1_000_000_000;
     private uint[]? _randomState;
     private int _randomIndex;
 
@@ -16,7 +16,7 @@ public sealed partial class DmRuntime {
         if (frame.Stack.Count < count) throw new CompatibilityException("DM evaluation stack underflow.");
 
         if (seed) {
-            var value = RandomInteger(frame.Stack[^1], -RandomSeedLimit, RandomSeedLimit, "rand_seed");
+            var value = RandomInteger(frame.Stack[^1], "rand_seed");
             ChargeWork(RandomStateLength + (_randomState is null ? RandomStateLength : 0), "rand_seed");
             SeedRandom(unchecked((uint)value));
             frame.Pop();
@@ -24,8 +24,8 @@ public sealed partial class DmRuntime {
             return;
         }
 
-        var low = RandomInteger(frame.Stack[^2], short.MinValue, short.MaxValue, "rand");
-        var high = RandomInteger(frame.Stack[^1], short.MinValue, short.MaxValue, "rand");
+        var low = RandomInteger(frame.Stack[^2], "rand");
+        var high = RandomInteger(frame.Stack[^1], "rand");
         if (high < low) throw new CompatibilityException("rand requires ordered inclusive bounds.");
 
         // Charge first-use storage and seeding together with the draw. A failed
@@ -35,20 +35,20 @@ public sealed partial class DmRuntime {
             var ticks = DateTime.UtcNow.Ticks;
             SeedRandom(unchecked((uint)(ticks ^ (ticks >> 32))));
         }
-        // Pinned native draws use one word even for equal bounds. The top 24
-        // bits form an exact unit fraction; round the product to a DM float
-        // before truncating. Every signed-16 inclusive width is exact here.
+        // One word per draw, including singletons. Both high + 1 and the width
+        // round to binary32. At wide bounds even a singleton can round upward.
         var unit = (NextRandomWord() >> 8) * (1f / 16777216f);
-        var offset = (int)(unit * (high - low + 1));
+        var width = (high + 1f) - low;
+        var offset = (int)(unit * width);
         frame.Pop();
         frame.Pop();
         frame.Push(low + offset);
     }
 
-    private static int RandomInteger(DmValue value, int minimum, int maximum, string operation) {
+    private static int RandomInteger(DmValue value, string operation) {
         if (value.Value is not float number || !float.IsFinite(number) || number != MathF.Truncate(number) ||
-            number < minimum || number > maximum)
-            throw new CompatibilityException($"{operation} requires finite integers from {minimum} through {maximum}.");
+            number < -RandomIntegerLimit || number > RandomIntegerLimit)
+            throw new CompatibilityException($"{operation} requires finite integers from {-RandomIntegerLimit} through {RandomIntegerLimit}.");
         return (int)number;
     }
 

@@ -45,7 +45,13 @@ public sealed class CompiledProject {
             for (int? current = i; current is not null; current = data.Types[current.Value].Parent) {
                 if (current < 0 || current >= data.Types.Length || !seen.Add(current.Value))
                     throw new CompatibilityException($"Invalid or cyclic type parent for type {i}.");
-                if (data.Types[current.Value].Path == "/mob") data.Types[i].IsMobSubtype = true;
+                var pathInChain = data.Types[current.Value].Path;
+                if (pathInChain == "/mob") data.Types[i].IsMobSubtype = true;
+                if (pathInChain == "/obj/screen") {
+                    // The IDs visited up to here are the effective descendants,
+                    // even when parent_type takes them outside the lexical path.
+                    data.Types[i].HasScreenAncestor = !seen.Any(id => ConflictsWithScreen(data.Types[id].Path));
+                }
             }
             var type = data.Types[i];
             if (type.Path == "/matrix") MatrixTypeId = i;
@@ -100,6 +106,17 @@ public sealed class CompiledProject {
         }
         _unindexedTypes = data.Types.Length;
     }
+
+    // Native value and object types keep their own representations even if a
+    // project explicitly reparents one of them below its screen type.
+    internal static bool HasNativeDatumStorage(string path) => path is
+        "/atom" or "/world" or "/client" or "/list" or "/savefile" or "/icon" or
+        "/matrix" or "/regex" or "/filter" or "/sound" or "/image" or "/mutable_appearance" or
+        "/generator" or "/particles" or "/database" or "/database/query" or
+        "/vector" or "/callee" or "/exception" or "/alist";
+
+    private static bool ConflictsWithScreen(string path) => HasNativeDatumStorage(path) ||
+        path is "/mob" or "/area" or "/turf" or "/dm_filter" or "/pixloc";
 
     // parent_type may legally move a lexically named /obj/screen or one of its
     // parents into another hierarchy. Only the native chain has screen behavior.
@@ -333,6 +350,7 @@ internal sealed class TypeChildIndex(TypeDefinition[] types) {
 internal sealed class TypeDefinition {
     // Derived runtime metadata. These internal fields are absent from the JSON contract.
     internal bool IsMobSubtype;
+    internal bool HasScreenAncestor;
     internal int FirstChildId = -1;
     internal int NextSiblingId = -1;
     public required string Path { get; init; }

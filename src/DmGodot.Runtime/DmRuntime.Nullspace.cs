@@ -90,34 +90,43 @@ public sealed partial class DmRuntime {
     private static string NullspaceRole(DmObject instance) => instance.ScreenState is null ? "mob" : "screen object";
 
     private static bool IsScreenAppearanceField(DmObject instance, string name) =>
-        instance.ScreenState is not null && name is ("icon" or "icon_state" or "screen_loc" or "layer" or "plane" or "mouse_opacity");
+        instance.ScreenState is not null && name is ("name" or "icon" or "icon_state" or "screen_loc" or "layer" or "plane" or "mouse_opacity");
 
-    private DmValue ScreenAppearanceValue(string name, DmValue value) {
+    private DmValue ScreenAppearanceValue(DmObject instance, string name, DmValue value) {
         switch (name) {
             case "icon":
                 if (value.IsNull) return DmValue.Null;
                 if (value.Value is DmResource resource) return new(ResolveMapIcon(resource.Path));
                 break;
-            case "icon_state": case "screen_loc":
-                if (value.IsNull) return DmValue.Null;
+            case "name": case "icon_state": case "screen_loc":
+                if (value.IsNull) {
+                    // A null declaration can derive a type-based name in BYOND.
+                    // Only a text prototype distinguishes a later assignment of null.
+                    if (name == "name" && _typeDefaults[instance.TypeId].Variables.GetValueOrDefault(name).Value is not string)
+                        throw new CompatibilityException("Reading or assigning an implicit screen name is not implemented.");
+                    return DmValue.Null;
+                }
                 if (value.Value is string text) {
-                    var location = name == "screen_loc";
-                    // Engine limits for the observed data-only subset, independent of native layout parsing.
-                    var limit = location ? 27 : 15;
-                    if (text.Length > limit || text.StartsWith(' ') || text.EndsWith(' '))
+                    // Engine limits for these data fields, independent of native layout parsing.
+                    var limit = name == "icon_state" ? 15 : 27;
+                    if (text.Length > limit || (name != "name" && (text.StartsWith(' ') || text.EndsWith(' '))))
                         throw new CompatibilityException($"Unsupported null-location screen object.{name} text length or padding.");
+                    var punctuation = name switch { "icon_state" => '-', "screen_loc" => ',', _ => ' ' };
                     ChargeNullspaceWork(text.Length);
                     foreach (var ch in text)
-                        if (!char.IsAsciiLetterOrDigit(ch) && ch != ' ' && ch != (location ? ',' : '-'))
+                        if (!char.IsAsciiLetterOrDigit(ch) && ch != ' ' && ch != punctuation)
                             throw new CompatibilityException($"Unsupported character in null-location screen object.{name}.");
-                    // BYOND clears an empty screen_loc but retains an empty icon_state.
-                    return location && text.Length == 0 ? DmValue.Null : value;
+                    // BYOND clears an empty screen_loc but retains an empty name or icon_state.
+                    return name == "screen_loc" && text.Length == 0 ? DmValue.Null : value;
                 }
                 break;
             case "mouse_opacity":
                 if (value.Value is 0f or 1f or 2f) return value;
                 break;
-            case "layer": case "plane":
+            case "layer":
+                if (value.Value is float layer && layer is >= -1 and <= 31) return value;
+                break;
+            case "plane":
                 // The bounded native fixture checked every integral value in this range.
                 if (value.Value is float n && n is >= -1 and <= 31 && n == MathF.Truncate(n)) return value;
                 break;
@@ -139,7 +148,7 @@ public sealed partial class DmRuntime {
         if (!screenAppearance && IsNativeNullspaceField(instance, name))
             throw new CompatibilityException($"Reading null-location {NullspaceRole(instance)}.{name} is not implemented.");
         if (!instance.TryGetVariable(name, out var value)) throw new CompatibilityException($"Unknown field '{name}'.");
-        return screenAppearance ? ScreenAppearanceValue(name, value) : value;
+        return screenAppearance ? ScreenAppearanceValue(instance, name, value) : value;
     }
 
     private void WriteNullspaceField(DmObject instance, string name, DmValue value) {
@@ -169,7 +178,7 @@ public sealed partial class DmRuntime {
             else _nullspaceMobs[instance.NullspaceSlot - 1] = movable with { Opaque = opacity != 0 };
             return;
         }
-        if (screenAppearance) value = ScreenAppearanceValue(name, value);
+        if (screenAppearance) value = ScreenAppearanceValue(instance, name, value);
         if (instance.DeferredVariables is { } slots) {
             ChargeNullspaceWork(4);
             foreach (var key in slots.Keys) ChargeNullspaceWork(1L + key.Length);

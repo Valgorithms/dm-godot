@@ -37,11 +37,6 @@ public sealed partial class DmRuntime {
         var initializer = ResolveInitializer(typeId, meter: true);
         var constructor = ResolveProc(typeId, "New", meter: true)
             ?? throw new CompatibilityException("Missing null-location movable constructor.");
-        if (isScreen && constructor.Arguments is { } formals && args.Length < formals.Length) {
-            // The screen's New receives all declared formal slots, including omitted nulls.
-            ChargeNullspaceWork((long)formals.Length + args.Length);
-            Array.Resize(ref args, formals.Length);
-        }
         ChargeNullspaceWork(8L + Math.Max(256, caller.Proc.MaxVariableId + 1) + args.Length);
         var instance = new DmObject(typeId, Data.Types[typeId].Path, prototype!);
         var frame = new Frame(caller.Proc, instance, args) {
@@ -50,14 +45,14 @@ public sealed partial class DmRuntime {
 
         // Native world membership and initial appearance precede DM <init>.
         // An omitted loc and an explicit null loc both leave xyz at zero;
-        // the constructor receives the original arguments and omitted screen formals.
+        // the constructor frame supplies any omitted screen formals.
         RegisterNullspaceMovable(instance, isScreen);
         fiber.ConstructingNullspaceMovable = true;
         PushFrame(fiber, frame);
     }
 
     private void ReserveMobSpawn(Frame frame, float delay, int jump) {
-        if (!frame.MobNew)
+        if (!frame.MovableNew || frame.Src is not { NullspaceSlot: > 0 })
             throw new CompatibilityException("Constructor spawn is only implemented directly in the mob's New or its super call.");
         if (delay <= 0 || delay != MathF.Truncate(delay) || (double)delay > int.MaxValue ||
             World.GetVariableOrDefault("tick_lag").Value is not 1f || World.GetVariableOrDefault("fps").Value is not 10f)
@@ -80,7 +75,7 @@ public sealed partial class DmRuntime {
         _queue.EnsureCapacity(capacity);
     }
 
-    private void PushCall(Fiber fiber, Procedure proc, DmObject? src, DmValue[] args, DmValue usr, bool mobNew = false) {
+    private void PushCall(Fiber fiber, Procedure proc, DmObject? src, DmValue[] args, DmValue usr, bool movableNew = false) {
         if (fiber.Frames.Count >= 512) throw new CompatibilityException("Procedure call depth limit exceeded.");
         if (fiber.ConstructingNullspaceMovable) {
             if (proc.Bytecode is not { Length: > 0 } &&
@@ -88,8 +83,14 @@ public sealed partial class DmRuntime {
                   proc is { Name: "New", Attributes: 0, MaxVariableId: 0, Bytecode.Length: 0, SourceInfo.Length: 0 } &&
                   proc.Arguments is null or { Length: 0 }))
                 throw new CompatibilityException($"Unverified empty procedure '{proc.Name}' during null-location movable construction.");
+            // Each screen New in the explicit super chain pads its own formal
+            // slots. An overriding constructor can declare fewer than its parent.
+            if (movableNew && src?.ScreenState is not null && proc.Arguments is { } formals && args.Length < formals.Length) {
+                ChargeNullspaceWork((long)formals.Length + args.Length);
+                Array.Resize(ref args, formals.Length);
+            }
             ChargeNullspaceWork(2L + Math.Max(256, proc.MaxVariableId + 1) + args.Length);
         }
-        fiber.Frames.Add(new Frame(proc, src, args) { Usr = usr, MobNew = mobNew });
+        fiber.Frames.Add(new Frame(proc, src, args) { Usr = usr, MovableNew = movableNew });
     }
 }

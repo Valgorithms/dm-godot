@@ -17,6 +17,8 @@ public sealed class CompiledProject {
     public int TypeCount => Data.Types.Length;
     public int ProcedureCount => Data.Procs.Length;
     internal int MatrixTypeId { get; } = -1;
+    internal int NullspaceScreenTypeId { get; } = -1;
+    private static readonly string[] ScreenParents = ["/obj", "/atom/movable", "/atom", "/datum"];
     private readonly HashSet<int> _nativeAtomPredicates = [];
     internal static bool IsAtomPredicateName(string name) =>
         name is "isarea" or "isturf" or "ismob" or "isobj" or "isloc" or "ismovable";
@@ -45,6 +47,7 @@ public sealed class CompiledProject {
             }
             var type = data.Types[i];
             if (type.Path == "/matrix") MatrixTypeId = i;
+            if (type.Path == "/obj/screen" && HasScreenParents(type.Parent)) NullspaceScreenTypeId = i;
             foreach (var id in (type.Procs ?? []).SelectMany(p => p).Concat(type.InitProc is int init ? [init] : []))
                 CheckProc(id);
             if (type.Path == "/list" && type.Parent == 0 && data.Types[0] is { Path: "/", Parent: null }) {
@@ -85,6 +88,16 @@ public sealed class CompiledProject {
             ValidateBytecode(proc);
         }
         _unindexedTypes = data.Types.Length;
+    }
+
+    // parent_type may legally move a lexically named /obj/screen or one of its
+    // parents into another hierarchy. Only the native chain has screen behavior.
+    private bool HasScreenParents(int? parent) {
+        foreach (var path in ScreenParents) {
+            if (parent is not int id || Data.Types[id].Path != path) return false;
+            parent = Data.Types[id].Parent;
+        }
+        return parent == 0 && Data.Types[0] is { Path: "/", Parent: null };
     }
 
     // Completed links are immutable and shared by runtimes using this project.

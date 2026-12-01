@@ -234,6 +234,24 @@ revision and opcode hash are checked separately by the build tooling and loader.
   raise compatibility errors. Located mobs, dynamic mob creation after global
   initialization, and creation through the unowned `DmRuntime.Boot()` entry
   point remain outside this subset.
+- An owned global initializer can construct an exact `/obj/screen` whose direct
+  parent is `/obj`, with an omitted location or one positional null. The screen
+  has zero coordinates, a null location and world membership before its type
+  initializer and `New` run. A per-runtime identity token lets the runtime
+  check membership without retaining the screen. The most-derived `New`
+  receives nulls for omitted formal arguments. Its DM body determines whether
+  the parent constructor runs. Initializers create fresh per-instance lists.
+  A rejected or cancelled startup discards the candidate world.
+  The screen's `icon` accepts null or the identity of a DMI approved in the
+  project's resource inventory. Reading a non-null default also checks the
+  inventory. The supported text subset accepts ASCII letters, digits and
+  interior spaces. `icon_state` also accepts hyphens and has a 15-character
+  limit. `screen_loc` also accepts commas and has a 27-character limit.
+  Both accept null. Empty text clears `screen_loc` and stays empty in `icon_state`.
+  `layer` and `plane` accept integers from −1 through 31, and `mouse_opacity`
+  accepts 0, 1 or 2. The runtime stores these fields per instance and charges
+  validation to the work allowance. Client screen placement and rendering
+  require separate support.
 - Dispatches positional instance-method calls against the receiver\'s actual type,
   preserving receiver `src`, inherited `usr`, overrides/super calls and cooperative
   suspension. Missing/null/non-object/native calls fail explicitly. Dynamic `call()`,
@@ -313,7 +331,7 @@ Enter/Exit, or collision callbacks. Executable world/turf type
 initializers and area/movable initializers outside the local-literal subset, sparse/overlapping maps, unsupported map entity overrides and all map area overrides are rejected
 rather than silently ignored. Static identities are eagerly allocated before New;
 contents/type enumeration remains unavailable. Dynamic atom creation is limited
-to null-location mobs during owned global initialization. The default area is retained
+to null-location mobs and exact `/obj/screen` objects during owned global initialization. The default area is retained
 and receives New even when no cell uses it, provided the map has at least one z level. Static loc links are readable (movable to turf, turf to area, area to null).
 Single-z area coordinates use the lowest turf by y, then x; coordinate reads on areas
 spanning multiple z levels fail explicitly because pinned upstream cross-z cache behavior

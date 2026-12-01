@@ -4845,6 +4845,297 @@ foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
     }));
 }
 
+
+foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
+    CompiledProject ScreenProject(string globals = "test_screen_globals", string? mode = null, Action<JsonNode>? configure = null) =>
+        StartupProject(artifact, globalInitializer: globals, worldInitializer: "test_dispatch_world", configure: json => {
+            if (mode is not null) {
+                var index = json["Globals"]!["Names"]!.AsArray().Select(n => n!.GetValue<string>()).ToList().IndexOf("screen_mode");
+                json["Globals"]!["Globals"]![index.ToString()] = mode;
+            }
+            configure?.Invoke(json);
+        });
+
+    tests.Add(($"HUD datum creates and retains independent null-location screen objects: {artifact}", () => {
+        var project = ScreenProject();
+        using var session = new DmStartupSession(project);
+        Check(session.Advance() is null && session.LogCount == 5 && session.PendingThreads == 0,
+            "HUD globals published early or changed constructor order.");
+        var runtime = session.Advance() ?? throw new Exception("Successful HUD startup did not publish.");
+        var hud = (DmObject)runtime.GetGlobal("fixture_hud").Value!;
+        var first = (DmObject)hud.Variables["first"].Value!; var second = (DmObject)hud.Variables["second"].Value!;
+        var mob = (DmObject)runtime.GetGlobal("hud_mob").Value!;
+        Check(ReferenceEquals(hud.Variables["first_alias"].Value, first) && ReferenceEquals(runtime.GetGlobal("last_screen").Value, second) &&
+            !ReferenceEquals(first, second) && runtime.MapEntities.Count == 0,
+            "A constructor alias lost its screen or a null-location object entered the map.");
+        Check(runtime.Logs.Select(l => l.Text).SequenceEqual(new[] {
+            "screen New", "first returned", "screen New", "second returned", "parent 1 0 0 0 1 1 0 0", "world-started"
+        }), "Nested HUD constructor order changed.");
+
+        foreach (var screen in new[] { first, second }) {
+            var seen = (DmList)screen.Variables["new_seen"].Value!;
+            DmValue[] expected = [new(screen), DmValue.Null, 0, 0, 0, 1, 1, 0, "screen initial", DmValue.Null,
+                DmValue.Null, DmValue.Null, DmValue.Null, DmValue.Null];
+            Check(seen.Values.SequenceEqual(expected), "Screen New lost its src, null location/arguments, membership or field initializer.");
+            runtime.InvokeGlobal("test_screen_after", new DmValue(screen));
+            var after = (DmList)runtime.GetGlobal("after_screen_new").Value!;
+            Check(after.Values.SequenceEqual(new DmValue[] { new(screen), DmValue.Null, 0, 0, 0, 1, 1, 0,
+                ReferenceEquals(screen, first) ? "first edit" : "screen initial" }), "Published screen fields differ from New or share state.");
+        }
+        var mobMarker = (DmList)mob.Variables["marker"].Value!;
+        runtime.InvokeGlobal("test_offmap_membership", new DmValue(mob));
+        var memberships = (DmList)runtime.GetGlobal("offmap_membership_result").Value!;
+        Check(memberships.Values.SequenceEqual(new DmValue[] { 1, 1 }) && mobMarker.Values.Single().Value is 0f &&
+            !ReferenceEquals(first.Variables["marker"].Value, second.Variables["marker"].Value) &&
+            !ReferenceEquals(first.Variables["marker"].Value, mobMarker),
+            "Creating a screen affected mob membership or shared a per-instance list.");
+        foreach (var value in new[] { -0.5f, 0f, 2f }) {
+            runtime.InvokeGlobal("test_screen_set_opacity", new DmValue(first), value);
+            runtime.InvokeGlobal("test_screen_after", new DmValue(first));
+            var row = (DmList)runtime.GetGlobal("after_screen_new").Value!;
+            Check(row.Values[7].Value is float opacity && opacity == (value == 0 ? 0 : 1),
+                "Screen opacity did not reflect the normalized finite value.");
+        }
+        Throws(() => runtime.InvokeGlobal("test_screen_set_opacity", new DmValue(first), float.NaN), "finite number");
+        runtime.InvokeGlobal("test_screen_after", new DmValue(second));
+        Check(((DmList)runtime.GetGlobal("after_screen_new").Value!).Values[7].Value is 0f,
+            "Writing opacity to one screen changed its sibling.");
+        using var other = new DmStartupSession(project);
+        Check(other.Advance() is null, "A second HUD world published during global initialization.");
+        var foreign = other.Advance() ?? throw new Exception("Second HUD world did not publish.");
+        Throws(() => foreign.InvokeGlobal("test_offmap_membership", new DmValue(first)), "does not belong to this world");
+        Throws(() => foreign.InvokeGlobal("test_screen_set_opacity", new DmValue(first), 0), "does not belong to this world");
+        runtime.InvokeGlobal("test_screen_after", new DmValue(first));
+        Check(((DmList)runtime.GetGlobal("after_screen_new").Value!).Values[7].Value is 1f,
+            "A rejected write changed screen opacity.");
+
+        Throws(() => runtime.InvokeGlobal("test_screen_appearance"), "approved");
+        Throws(() => runtime.InvokeGlobal("test_screen_loc_write"), ".loc");
+        Throws(() => runtime.InvokeGlobal("test_screen_globals"), "native/atom type");
+        Check(ReferenceEquals(runtime.GetGlobal("last_screen").Value, second) &&
+            ReferenceEquals(runtime.GetGlobal("fixture_hud").Value, hud), "A rejected creation replaced a published screen.");
+    }));
+
+    tests.Add(($"screen HUD stores only approved DMI identity and its own ordinary appearance fields: {artifact}", () => {
+        const string asset = "icons/sign.dmi";
+        var resources = JsonNode.Parse(File.ReadAllText(artifact))!["Resources"]!.AsArray()
+            .Select(node => node!.GetValue<string>()).ToArray();
+        var token = resources.Single(name => name.EndsWith("/" + asset, StringComparison.Ordinal));
+        var binding = new DmMapIconBinding(Array.IndexOf(resources, token), token, asset);
+        var files = new DmFileInventory([asset]);
+        var project = ScreenProject(globals: "test_screen_hud_startup");
+        DmMapIconInventory Inventory(params DmMapIconBinding[] bindings) => new(project, files, bindings);
+        using (var denied = new DmStartupSession(project, mapIcons: Inventory())) {
+            Throws(() => denied.Advance(), "approved");
+            Check(denied.LogCount == 5 && denied.PendingThreads == 0, "Unbound screen icon published an incomplete HUD.");
+            StartupError<InvalidOperationException>(() => denied.Advance());
+        }
+        using var session = new DmStartupSession(project, mapIcons: Inventory(binding));
+        Check(session.Advance() is null, "A screen icon write exposed an incomplete world.");
+        var runtime = session.Advance() ?? throw new Exception("Approved screen appearance failed to publish.");
+        var hud = (DmObject)runtime.GetGlobal("fixture_hud").Value!;
+        var first = hud.Variables["first"];
+        var second = hud.Variables["second"];
+        DmValue[] View(DmValue subject) {
+            runtime.InvokeGlobal("test_screen_view", subject);
+            return ((DmList)runtime.GetGlobal("after_screen_new").Value!).Values.ToArray();
+        }
+        DmValue[] expected = [new(new DmResource(token)), "WEST,SOUTH to EAST,NORTH", "druggy", 17, 15, 0];
+        DmValue[] defaults = [DmValue.Null, DmValue.Null, DmValue.Null, 20, 15, 1];
+        Check(View(hud.Variables["first_alias"]).SequenceEqual(expected) && View(second).SequenceEqual(defaults),
+            "An alias or untouched sibling observed the wrong screen appearance.");
+        Throws(() => runtime.InvokeGlobal("test_screen_set_icon", first, new DmValue(new DmResource("unapproved.dmi"))), "approved");
+        Throws(() => runtime.InvokeGlobal("test_screen_set_icon", first, token), "screen object.icon");
+        Check(View(first).SequenceEqual(expected), "A rejected icon write replaced the authorized DMI.");
+        void Set(string name, DmValue value) => runtime.InvokeGlobal("test_screen_appearance_field", first, name, value);
+        foreach (var (name, value) in new (string, DmValue)[] {
+            ("screen_loc", 7), ("screen_loc", "bad\nlocation"), ("screen_loc", "4-1"),
+            ("screen_loc", new string('x', 28)), ("screen_loc", "4,1 "), ("icon_state", "é"),
+            ("icon_state", "bad,state"), ("icon_state", " leading"), ("icon_state", new string('x', 16)),
+            ("layer", 0.5f), ("layer", 32), ("plane", -2), ("mouse_opacity", 3)
+        }) Throws(() => Set(name, value), "screen object." + name);
+        Check(View(hud.Variables["first_alias"]).SequenceEqual(expected), "A rejected field write changed the HUD.");
+        Set("screen_loc", "ordinary invalid coordinate"); Set("icon_state", "arbitrary-state");
+        var longest = View(first);
+        Check(longest[1].Value is "ordinary invalid coordinate" && longest[2].Value is "arbitrary-state",
+            "The measured upper text boundaries changed.");
+        Set("layer", -1); Set("plane", 31); Set("mouse_opacity", 2); Set("screen_loc", "");
+        var edges = View(first);
+        Check(edges[1].IsNull && edges[3].Value is -1f && edges[4].Value is 31f && edges[5].Value is 2f,
+            "Screen field boundaries or empty screen_loc normalization changed.");
+        Set("icon_state", "");
+        Check(View(first)[2].Value is "", "Empty state collapsed into null.");
+        Set("icon_state", DmValue.Null);
+        runtime.InvokeGlobal("test_screen_set_icon", first, DmValue.Null);
+        var cleared = View(first);
+        Check(cleared[0].IsNull && cleared[2].IsNull && View(second).SequenceEqual(defaults),
+            "Clearing a screen icon or state changed a sibling or failed to clear its own field.");
+
+        var inherited = ScreenProject(configure: json => {
+            var parent = json["Types"]![TypeId(json, "/obj")]!;
+            parent["Variables"]!["icon"] = new JsonObject { ["type"] = 0, ["resourcePath"] = token };
+            json["Types"]![TypeId(json, "/obj/screen")]!["ConstVariables"] = new JsonArray("layer");
+        });
+        foreach (var granted in new[] { false, true }) {
+            using var phase = new DmStartupSession(inherited, mapIcons: new DmMapIconInventory(inherited, files,
+                granted ? [binding] : []));
+            Check(phase.Advance() is null, "An inherited default published a partial screen.");
+            var next = phase.Advance() ?? throw new Exception("Screen with an unread inherited icon failed to publish.");
+            var screen = next.GetGlobal("last_screen");
+            if (granted) {
+                next.InvokeGlobal("test_screen_view", screen);
+                Check(((DmList)next.GetGlobal("after_screen_new").Value!).Values[0] == new DmValue(new DmResource(token)),
+                    "An approved inherited icon lost its compiler identity.");
+                Throws(() => next.InvokeGlobal("test_screen_appearance_field", screen, "layer", 17), "const");
+                next.InvokeGlobal("test_screen_view", screen);
+                Check(((DmList)next.GetGlobal("after_screen_new").Value!).Values[3].Value is 20f, "Const layer mutated.");
+            } else {
+                Throws(() => next.InvokeGlobal("test_screen_view", screen), "approved");
+                Check(next.GetGlobal("after_screen_new").IsNull, "An unbound inherited icon escaped its read guard.");
+            }
+        }
+    }));
+
+    tests.Add(($"screen New forwards the padded formal argument slots: {artifact}", () => {
+        // The five-formal source constructor must have five actual slots even
+        // when called with zero or one null. Named reads alone cannot prove it.
+        // Forward the frame to splittext: null input is accepted with 2..5
+        // arguments, and a sixth synthetic formal crosses its arity limit.
+        foreach (var extra in new[] { false, true }) {
+            var project = ScreenProject(configure: json => {
+                var procs = json["Procs"]!.AsArray();
+                var owner = TypeId(json, "/obj/screen");
+                var ctor = procs.Single(p => p!["OwningTypeId"]?.GetValue<int>() == owner && p["Name"]!.GetValue<string>() == "New")!;
+                var args = ctor["Arguments"]!.AsArray();
+                Check(args.Count == 5, "Expected Civ13-shaped screen constructor.");
+                if (extra) args.Add(new JsonObject { ["Name"] = "sixth" });
+                var split = procs.Select((p, id) => (p, id)).Single(item => item.p!["Name"]!.GetValue<string>() == "splittext" &&
+                    (item.p["OwningTypeId"]?.GetValue<int>() ?? 0) == 0).id;
+                ctor["Bytecode"] = Convert.ToBase64String([(byte)DreamProcOpcode.Call, 11,
+                    .. BitConverter.GetBytes(split), 4, 0, 0, 0, 0, (byte)DreamProcOpcode.Return]);
+                ctor["SourceInfo"] = new JsonArray();
+            });
+            using var session = new DmStartupSession(project);
+            if (extra) {
+                Throws(() => session.Advance(), "splittext requires two to five arguments");
+                Check(session.LogCount == 0, "A rejected six-slot constructor returned to the HUD.");
+            } else {
+                Check(session.Advance() is null && session.LogCount == 3 && session.Advance() is not null,
+                    "Forwarding from the zero/null screen constructions failed.");
+            }
+        }
+    }));
+
+    tests.Add(($"synthetic screen initializer observes its registered identity before New: {artifact}", () => {
+        // DreamMaker's passive world.contents snapshot sees the screen before New.
+        // Observe that phase without granting a general native list view to DM.
+        var project = ScreenProject(mode: "super", configure: json => {
+            var owner = TypeId(json, "/obj/screen");
+            var procs = json["Procs"]!.AsArray();
+            var init = procs[json["Types"]![owner]!["InitProc"]!.GetValue<int>()]!;
+            var witness = procs.Single(p => p!["Name"]!.GetValue<string>() == "observe_screen_initializer" &&
+                p["OwningTypeId"]?.GetValue<int>() == owner)!;
+            foreach (var field in new[] { "Bytecode", "SourceInfo", "MaxStackSize" }) init[field] = witness[field]!.DeepClone();
+        });
+        using var session = new DmStartupSession(project);
+        Check(session.Advance() is null, "Screen initialization published a partial world.");
+        var runtime = session.Advance() ?? throw new Exception("Completed HUD world did not publish.");
+        var hud = (DmObject)runtime.GetGlobal("fixture_hud").Value!;
+        foreach (var name in new[] { "first", "second" }) {
+            var screen = (DmObject)hud.Variables[name].Value!;
+            var observed = (DmList)screen.Variables["init_seen"].Value!;
+            Check(observed.Values.SequenceEqual(new DmValue[] { new(screen), DmValue.Null, 0, 0, 0, 1, 1, 0, DmValue.Null }) &&
+                ((DmList)screen.Variables["new_seen"].Value!).Values[8].Value is "screen initial",
+                "Initializer did not see the returned screen before its marker assignment and New.");
+        }
+    }));
+
+    tests.Add(($"screen constructor faults and cancellation close the owned world before publication: {artifact}", () => {
+        foreach (var (mode, diagnostic) in new[] { ("fault", "world.tick_usage"), ("spin", "Instruction budget exhausted"),
+            ("spawn", "spawn"), ("sleep", "yield"), ("nested", "nested") }) {
+            using var session = new DmStartupSession(ScreenProject(mode: mode));
+            Throws(() => session.Advance(), diagnostic);
+            Check(session.LogCount == 1 && session.PendingThreads == 0, "Faulting screen escaped its constructor prefix.");
+            if (mode == "spin") Check(session.GlobalWork is { Remaining: 0 }, "Looping screen constructor escaped the global budget.");
+            StartupError<InvalidOperationException>(() => session.Advance());
+        }
+        var project = ScreenProject();
+        using var token = new CancellationTokenSource();
+        using var cancelled = new DmStartupSession(project, cancellationToken: token.Token);
+        for (var i = 0; cancelled.LogCount == 0; i++)
+            Check(i < 1000 && !cancelled.AdvanceGlobals(1), "Screen New did not produce a cancellable prefix.");
+        token.Cancel();
+        StartupError<OperationCanceledException>(() => cancelled.Advance());
+        StartupError<InvalidOperationException>(() => cancelled.Advance());
+        Check(cancelled.LogCount == 1 && cancelled.PendingThreads == 0, "Cancelled screen constructor resumed.");
+        using var fresh = new DmStartupSession(project);
+        Check(fresh.Advance() is null && fresh.LogCount == 5 && fresh.Advance() is { } runtime && runtime.MapEntities.Count == 0,
+            "Fresh startup inherited a partial screen world.");
+    }));
+
+    tests.Add(($"a reparented /obj/screen retains the existing constructor of its actual type: {artifact}", () => {
+        var mobProject = ScreenProject(globals: "test_screen_one", mode: "spawn", configure: json => {
+            json["Types"]![TypeId(json, "/obj/screen")]!["Parent"] = TypeId(json, "/mob");
+        });
+        using var mobSession = new DmStartupSession(mobProject);
+        Check(mobSession.Advance() is null && mobSession.PendingThreads == 1, "A reparented mob lost its constructor spawn.");
+        var mobWorld = mobSession.Advance() ?? throw new Exception("Reparented mob startup did not publish.");
+        var mob = mobWorld.GetGlobal("last_screen");
+        mobWorld.InvokeGlobal("test_screen_as_mob", mob);
+        var row = (DmList)mobWorld.GetGlobal("after_screen_new").Value!;
+        Check(row.Values.SequenceEqual(new DmValue[] { DmValue.Null, 1, 1 }), "Reparented mob lost its client or membership semantics.");
+        mobWorld.AdvanceBy(10);
+        Check(mobWorld.PendingThreads == 0 && mobWorld.Logs[^1].Text == "screen callback", "Reparented mob callback did not run.");
+
+        var datumProject = ScreenProject(globals: "test_screen_one", configure: json => {
+            var id = TypeId(json, "/obj/screen");
+            var type = json["Types"]![id]!;
+            type["Parent"] = TypeId(json, "/datum");
+            type["Variables"]!.AsObject().Remove("layer");
+            type["Variables"]!.AsObject().Remove("plane");
+            // The ordinary datum's New uses only world output, without atom fields.
+            var procs = json["Procs"]!.AsArray();
+            var ctor = procs.Single(p => p!["OwningTypeId"]?.GetValue<int>() == id && p["Name"]!.GetValue<string>() == "New")!;
+            var body = procs.Single(p => p!["Name"]!.GetValue<string>() == "test_dispatch_world")!;
+            foreach (var field in new[] { "Bytecode", "SourceInfo", "MaxStackSize" }) ctor[field] = body[field]!.DeepClone();
+        });
+        var datumWorld = new DmRuntime(datumProject);
+        datumWorld.Boot();
+        var first = (DmObject)datumWorld.GetGlobal("last_screen").Value!;
+        datumWorld.InvokeGlobal("test_screen_one");
+        var second = (DmObject)datumWorld.GetGlobal("last_screen").Value!;
+        Check(!ReferenceEquals(first, second) && first.TypePath == "/obj/screen" &&
+            !ReferenceEquals(first.Variables["marker"].Value, second.Variables["marker"].Value) &&
+            datumWorld.Logs.Select(log => log.Text).SequenceEqual(new[] { "world-started", "world-started", "world-started" }),
+            "Reparented datum did not retain ordinary construction in direct Boot and after startup.");
+    }));
+
+    tests.Add(($"screen creation requires owned global initialization and the supported type and location: {artifact}", () => {
+        foreach (var (proc, diagnostic, logs) in new[] {
+            ("test_screen_place", "no arguments or one positional null", 1),
+            ("test_screen_extra_arg", "no arguments or one positional null", 0),
+            ("test_screen_subtype", "native/atom type", 0), ("test_native_creation_error", "native/atom type", 0) }) {
+            using var session = new DmStartupSession(ScreenProject(proc));
+            Throws(() => session.Advance(), diagnostic);
+            Check(session.LogCount == logs && session.PendingThreads == 0, "Unsupported form ran another constructor.");
+            StartupError<InvalidOperationException>(() => session.Advance());
+        }
+        using var unverified = new DmStartupSession(ScreenProject(configure: json => {
+            json["Types"]![TypeId(json, "/obj/screen")]!["Parent"] = TypeId(json, "/atom/movable");
+        }));
+        Throws(() => unverified.Advance(), "native/atom type");
+        using var malformed = new DmStartupSession(ScreenProject(configure: json => {
+            json["Types"]![TypeId(json, "/obj")]!["Parent"] = TypeId(json, "/atom");
+        }));
+        Throws(() => malformed.Advance(), "native/atom type");
+        Check(malformed.LogCount == 0 && malformed.PendingThreads == 0, "A malformed screen hierarchy entered New.");
+        var direct = new DmRuntime(ScreenProject());
+        Throws(direct.Boot, "native/atom type");
+        Check(direct.Logs.Count == 0 && direct.GetGlobal("fixture_hud").IsNull && direct.GetGlobal("last_screen").IsNull,
+            "Direct Boot published a partial HUD.");
+    }));
+}
+
 var failed = 0;
 foreach (var (name, run) in tests) {
     try { run(); Console.WriteLine($"PASS {name}"); }

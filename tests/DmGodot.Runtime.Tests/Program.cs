@@ -4563,6 +4563,7 @@ foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
             ("test_offmap_abort", "world.tick_usage", 3),
             ("test_offmap_budget", "Instruction budget exhausted", 3),
             ("test_offmap_spawn", "spawn", 3),
+            ("test_offmap_immediate_spawn", "spawn", 3),
             ("test_offmap_sleep", "yield", 3),
             ("test_offmap_nested", "nested", 3),
             ("test_offmap_placed", "one positional null", 1),
@@ -4616,6 +4617,110 @@ foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
         Check(wrongPhase.Advance() is null, "Successful globals published before world.New.");
         Throws(() => wrongPhase.Advance(), "native/atom type");
         StartupError<InvalidOperationException>(() => wrongPhase.Advance());
+    }));
+}
+
+
+foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
+    var parentPath = "/mob/offmap_deferred";
+    CompiledProject DeferredProject(string globals = "test_offmap_deferred_startup", Action<JsonNode>? configure = null) =>
+        StartupProject(artifact, globalInitializer: globals, worldInitializer: "test_dispatch_world", configure: configure);
+
+    tests.Add(($"positive constructor spawn runs once after its inherited New returns: {artifact}", () => {
+        foreach (var increments in new double[][] { [9, 1], [10] }) {
+            using var session = new DmStartupSession(DeferredProject());
+            Check(session.Advance() is null && session.PendingThreads == 1 && session.LogCount == 4,
+                "Positive spawn suspended New or published a world before boot completed.");
+            var runtime = session.Advance() ?? throw new Exception("Completed startup did not publish.");
+            var prefix = new[] { "child entered", "parent returned", "child returned", "caller returned", "world-started" };
+            Check(runtime.Logs.Select(log => log.Text).SequenceEqual(prefix) && runtime.Logs.All(log => log.Time == 0) &&
+                runtime.GetGlobal("deferred_capture").IsNull, "Deferred callback ran during construction or world.New.");
+            foreach (var elapsed in increments) {
+                runtime.AdvanceBy(elapsed);
+                if (runtime.Time < 10)
+                    Check(runtime.PendingThreads == 1 && runtime.GetGlobal("deferred_capture").IsNull && runtime.Logs.Count == prefix.Length,
+                        "Constructor callback ran before its due time.");
+            }
+            var mob = (DmObject)runtime.GetGlobal("deferred_mob").Value!;
+            var captured = (DmList)runtime.GetGlobal("deferred_capture").Value!;
+            Check(captured.Values.SequenceEqual(new DmValue[] { new(mob), DmValue.Null, DmValue.Null, "argument at spawn",
+                "local at spawn", mob.Variables["shared_values"], "shared edit", "result at spawn", 10 }),
+                "Deferred callback lost its receiver, client guard, copied bindings, shared list, result or due time.");
+            runtime.AdvanceBy(10);
+            Check(runtime.PendingThreads == 0 && runtime.Logs.Count == prefix.Length + 1 &&
+                runtime.Logs[^1] == new RuntimeLog(10, "callback"), "Deferred callback was lost, repeated or ran late.");
+        }
+    }));
+
+    tests.Add(($"fault or cancellation after constructor enqueue discards the startup candidate: {artifact}", () => {
+        using var failedSession = new DmStartupSession(DeferredProject("test_offmap_deferred_fault"));
+        Throws(() => failedSession.Advance(), "world.tick_usage");
+        Check(failedSession.PendingThreads == 1 && failedSession.LogCount == 4,
+            "Initializer fault did not occur between queuing the child and running it.");
+        StartupError<InvalidOperationException>(() => failedSession.Advance());
+
+        var project = DeferredProject();
+        using var token = new CancellationTokenSource();
+        using var cancelled = new DmStartupSession(project, cancellationToken: token.Token);
+        for (var i = 0; cancelled.PendingThreads == 0; i++)
+            Check(i < 1000 && !cancelled.AdvanceGlobals(1), "Spawn did not enqueue during constructor stepping.");
+        token.Cancel();
+        StartupError<OperationCanceledException>(() => cancelled.Advance());
+        StartupError<InvalidOperationException>(() => cancelled.Advance());
+        Check(cancelled.PendingThreads == 1 && cancelled.LogCount == 1, "Cancellation resumed the constructor or callback.");
+        using var fresh = new DmStartupSession(project);
+        Check(fresh.Advance() is null && fresh.PendingThreads == 1, "A discarded callback escaped into a fresh world.");
+        var runtime = fresh.Advance() ?? throw new Exception("Fresh startup did not publish.");
+        runtime.AdvanceBy(10);
+        Check(runtime.PendingThreads == 0 && runtime.Logs.Count(l => l.Text == "callback") == 1,
+            "Fresh runtime ran a callback owned by a discarded session.");
+    }));
+
+    tests.Add(($"constructor spawn reserves frame and queue work before enqueue: {artifact}", () => {
+        var project = DeferredProject(configure: json => {
+            var owner = TypeId(json, parentPath);
+            var parentNew = json["Procs"]!.AsArray().Single(p => p!["Name"]!.GetValue<string>() == "New" &&
+                p["OwningTypeId"]?.GetValue<int>() == owner)!;
+            // Price a large but supported frame twice, on entry to New and at the spawn capture.
+            parentNew["MaxVariableId"] = 38_000;
+        });
+        using var standard = new DmStartupSession(project);
+        Throws(() => standard.Advance(), "budget exhausted during null-location mob spawn");
+        Check(standard.PendingThreads == 0 && standard.LogCount == 1, "Rejected spawn queued a child or resumed its parent.");
+        StartupError<InvalidOperationException>(() => standard.Advance());
+        using var extended = new DmStartupSession(project, null, null, default, null, DmGlobalInitializationProfile.Extended);
+        Check(extended.Advance() is null && extended.PendingThreads == 1, "Same finite capture failed with sufficient cumulative work.");
+        var runtime = extended.Advance() ?? throw new Exception("Extended fixture did not publish.");
+        runtime.AdvanceBy(10);
+        Check(runtime.PendingThreads == 0 && runtime.Logs[^1] == new RuntimeLog(10, "callback"),
+            "The sufficiently funded callback did not complete.");
+    }));
+
+    tests.Add(($"constructor spawn requires a New frame, supported timing and delay: {artifact}", () => {
+        void Denied(CompiledProject project, int logs) {
+            using var session = new DmStartupSession(project);
+            Throws(() => session.Advance(), "spawn");
+            Check(session.LogCount == logs && session.PendingThreads == 0, "A denied context or delay enqueued work.");
+            StartupError<InvalidOperationException>(() => session.Advance());
+        }
+        Denied(DeferredProject("test_offmap_deferred_helper"), 1);
+        Denied(DeferredProject(configure: json => {
+            // Install the actual helper body in this synthetic initializer to test frame-role admission.
+            var owner = TypeId(json, parentPath);
+            var procs = json["Procs"]!.AsArray();
+            var init = procs[json["Types"]![owner]!["InitProc"]!.GetValue<int>()]!;
+            var helper = procs.Single(p => p!["Name"]!.GetValue<string>() == "queue_outside_new" &&
+                p["OwningTypeId"]?.GetValue<int>() == owner)!;
+            foreach (var field in new[] { "Bytecode", "SourceInfo", "MaxStackSize" })
+                init[field] = helper[field]!.DeepClone();
+        }), 0);
+        foreach (var (field, value) in new[] { ("tick_lag", 2), ("fps", 20) })
+            Denied(DeferredProject(configure: json => json["Types"]![TypeId(json, "/world")]!["Variables"]![field] = value), 1);
+        foreach (var delay in new[] { 0.5f, 2_147_483_648f })
+            Denied(DeferredProject("test_offmap_spawn", json => {
+                var index = json["Globals"]!["Names"]!.AsArray().Select(n => n!.GetValue<string>()).ToList().IndexOf("offmap_probe_delay");
+                json["Globals"]!["Globals"]![index.ToString()] = delay;
+            }), 3);
     }));
 }
 

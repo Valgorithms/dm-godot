@@ -51,7 +51,31 @@ public sealed partial class DmRuntime {
         PushFrame(fiber, frame);
     }
 
-    private void PushCall(Fiber fiber, Procedure proc, DmObject? src, DmValue[] args, DmValue usr) {
+    private void ReserveMobSpawn(Frame frame, float delay, int jump) {
+        if (!frame.MobNew)
+            throw new CompatibilityException("Constructor spawn is only implemented directly in the mob's New or its super call.");
+        if (delay <= 0 || delay != MathF.Truncate(delay) || (double)delay > int.MaxValue ||
+            World.GetVariableOrDefault("tick_lag").Value is not 1f || World.GetVariableOrDefault("fps").Value is not 10f)
+            throw new CompatibilityException("Constructor spawn requires a positive whole-decisecond delay at ten ticks per second.");
+        if (frame.Stack.Count != 0 || jump <= frame.Reader.Position)
+            throw new CompatibilityException("Constructor spawn requires an empty expression stack and a forward parent continuation.");
+
+        // The child owns one frame with shallow copies of arguments and locals,
+        // an empty enumerator array and an independent fiber. Reserve the copy,
+        // fixed storage and the priority queue's heap work before creating it.
+        long work = 32L + 2L * (frame.Arguments.Length + (long)frame.Locals.Length)
+            + 2L * (1 + System.Numerics.BitOperations.Log2((uint)_queue.Count + 1));
+        int capacity = _queue.Capacity;
+        if (_queue.Count == capacity) {
+            if (capacity == Array.MaxLength) throw new CompatibilityException("Constructor spawn queue is full.");
+            capacity = (int)Math.Min(Array.MaxLength, Math.Max(4L, 2L * capacity));
+            work += (long)capacity + _queue.Count;
+        }
+        ChargeWork(work, "null-location mob spawn");
+        _queue.EnsureCapacity(capacity);
+    }
+
+    private void PushCall(Fiber fiber, Procedure proc, DmObject? src, DmValue[] args, DmValue usr, bool mobNew = false) {
         if (fiber.Frames.Count >= 512) throw new CompatibilityException("Procedure call depth limit exceeded.");
         if (fiber.ConstructingMob) {
             if (proc.Bytecode is not { Length: > 0 } &&
@@ -61,6 +85,6 @@ public sealed partial class DmRuntime {
                 throw new CompatibilityException($"Unverified empty procedure '{proc.Name}' during null-location mob construction.");
             MobWork(2L + Math.Max(256, proc.MaxVariableId + 1) + args.Length);
         }
-        fiber.Frames.Add(new Frame(proc, src, args) { Usr = usr });
+        fiber.Frames.Add(new Frame(proc, src, args) { Usr = usr, MobNew = mobNew });
     }
 }

@@ -1003,6 +1003,27 @@ var/obj/screen/mask_twin
 var/obj/screen/mask_alias
 var/mask_kind = /obj/screen/fixture_mask
 
+/obj/screen/fixture_range
+    screen_loc = "WEST+2,SOUTH+2 to WEST+4,NORTH-2"
+    var/constructor_location
+    New()
+        ..()
+        constructor_location = screen_loc
+
+/obj/screen/fixture_range/inherited
+
+/proc/test_screen_range_pair()
+    mask_first = new /obj/screen/fixture_range/inherited()
+    mask_alias = mask_first
+    mask_twin = new /obj/screen/fixture_range/inherited(null)
+
+/proc/test_screen_range_read(obj/screen/subject)
+    after_screen_new = subject.screen_loc
+
+/proc/test_screen_range_budget(obj/screen/subject, padding, value)
+    splittext(padding, ",")
+    subject.screen_loc = value
+
 /obj/screen/fixture_mask
     name = "gas mask"
     icon = 'icons/sign.dmi'

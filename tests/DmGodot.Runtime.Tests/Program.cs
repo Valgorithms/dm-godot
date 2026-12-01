@@ -5017,6 +5017,94 @@ foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
         }
     }));
 
+    const string maskRectangle = "WEST+2,SOUTH+2 to WEST+4,NORTH-2";
+    DmRuntime RangeRuntime(string initializer = "test_screen_range_pair") {
+        using var session = new DmStartupSession(ScreenProject(initializer));
+        Check(session.Advance() is null, "A screen range escaped global initialization.");
+        return session.Advance() ?? throw new Exception("Completed screen initialization did not publish.");
+    }
+    DmValue ReadRange(DmRuntime runtime, DmValue screen) {
+        runtime.InvokeGlobal("test_screen_range_read", screen);
+        return runtime.GetGlobal("after_screen_new");
+    }
+
+    tests.Add(($"screen_loc preserves inherited rectangles and independent HUD writes: {artifact}", () => {
+        var runtime = RangeRuntime();
+        var first = runtime.GetGlobal("mask_first");
+        var twin = runtime.GetGlobal("mask_twin");
+        var alias = runtime.GetGlobal("mask_alias");
+        Check(ReferenceEquals(first.Value, alias.Value) && !ReferenceEquals(first.Value, twin.Value), "Screen aliases changed.");
+        foreach (var screen in new[] { first, twin })
+            Check(((DmObject)screen.Value!).Variables["constructor_location"].Value is maskRectangle &&
+                ReadRange(runtime, screen).Value is maskRectangle, "New and the caller differ on an inherited range.");
+
+        // The eight darkMask and four vimpaired assignments in pinned Civ13 hud.dm.
+        foreach (var location in new[] {
+            maskRectangle, "WEST+4,SOUTH+2 to EAST-5,SOUTH+4", "WEST+5,NORTH-4 to EAST-5,NORTH-2",
+            "EAST-4,SOUTH+2 to EAST-2,NORTH-2", "WEST,SOUTH to EAST,SOUTH+1", "WEST,SOUTH+2 to WEST+1,NORTH",
+            "EAST-1,SOUTH+2 to EAST,NORTH", "WEST+2,NORTH-1 to EAST-2,NORTH",
+            "1,1 to 5,15", "5,1 to 10,5", "6,11 to 10,15", "11,1 to 15,15",
+            "WEST-9,NORTH+9 to EAST+9,SOUTH-9", "WEST-0,NORTH+0 to EAST+0,SOUTH-0",
+            "4,1", "WEST,SOUTH to EAST,NORTH", "ordinary invalid coordinate"
+        }) {
+            runtime.InvokeGlobal("test_screen_appearance_field", first, "screen_loc", location);
+            Check(ReadRange(runtime, alias).Value as string == location && ReadRange(runtime, twin).Value is maskRectangle,
+                $"The range '{location}' lost text or changed an independent instance.");
+        }
+        foreach (var empty in new[] { DmValue.Null, new DmValue("") }) {
+            runtime.InvokeGlobal("test_screen_appearance_field", first, "screen_loc", empty);
+            Check(ReadRange(runtime, alias).IsNull && ReadRange(runtime, twin).Value is maskRectangle,
+                "Clearing screen_loc lost its null normalization or cleared another instance.");
+        }
+    }));
+
+    tests.Add(($"screen range admission stays bounded and field-specific: {artifact}", () => {
+        var runtime = RangeRuntime("test_screen_globals");
+        var hud = (DmObject)runtime.GetGlobal("fixture_hud").Value!;
+        var first = hud.Variables["first"];
+        runtime.InvokeGlobal("test_screen_appearance_field", first, "screen_loc", maskRectangle);
+        // Some of these values are retained by BYOND. The engine only admits a bounded subset.
+        foreach (var rejected in new[] { "WEST,SOUTH to EAST,SOUTH+10", "west,SOUTH to EAST,SOUTH+1",
+            "WEST,SOUTH TO EAST,SOUTH+1", "WEST,SOUTH  to EAST,SOUTH+1", "WEST+1,SOUTH to EAST,SOUTH\n",
+            "NORTH+1,WEST to EAST,SOUTH", "WEST+١,SOUTH to EAST,SOUTH", "WEST,SOUTH to EAST,SOUTH+",
+            maskRectangle + "X", new string('X', 28), "4-1" })
+            Throws(() => runtime.InvokeGlobal("test_screen_appearance_field", first, "screen_loc", rejected), "screen object.screen_loc");
+        Throws(() => runtime.InvokeGlobal("test_screen_appearance_field", first, "icon_state", maskRectangle), "screen object.icon_state");
+        Throws(() => runtime.InvokeGlobal("test_mask_set_name", first, maskRectangle), "screen object.name");
+        Check(ReadRange(runtime, hud.Variables["first_alias"]).Value is maskRectangle, "A denied write replaced screen_loc.");
+
+        var invalid = ScreenProject("test_screen_range_pair", configure: json =>
+            json["Types"]![TypeId(json, "/obj/screen/fixture_range")]!["Variables"]!["screen_loc"] = maskRectangle + "X");
+        using var failed = new DmStartupSession(invalid);
+        Throws(() => failed.Advance(), "screen object.screen_loc");
+        StartupError<InvalidOperationException>(() => failed.Advance());
+    }));
+
+    tests.Add(($"screen range validation charges work before replacing the prior location: {artifact}", () => {
+        var runtime = RangeRuntime("test_screen_globals");
+        var hud = (DmObject)runtime.GetGlobal("fixture_hud").Value!;
+        var first = hud.Variables["first"];
+        // Each additional character of padding consumes three splittext work units.
+        // Find the ordinary frame's boundary for a one-character write in this compiler mode.
+        void Assign(int padding, string value) =>
+            runtime.InvokeGlobal("test_screen_range_budget", first, new string('x', padding), value);
+        var funded = 0;
+        var denied = DmRuntime.DefaultInstructionBudget / 3 + 1;
+        Assign(funded, "A");
+        while (denied - funded > 1) {
+            var middle = (funded + denied) / 2;
+            try { Assign(middle, "A"); funded = middle; }
+            catch (CompatibilityException ex) when (ex.Message.Contains("budget exhausted", StringComparison.OrdinalIgnoreCase)) {
+                denied = middle;
+            }
+        }
+        Assign(funded, "A");
+        Throws(() => Assign(funded, maskRectangle), "budget exhausted during");
+        Check(ReadRange(runtime, hud.Variables["first_alias"]).Value is "A", "Work exhaustion partially applied a range.");
+        Assign(0, maskRectangle);
+        Check(ReadRange(runtime, first).Value is maskRectangle, "The funded range did not commit.");
+    }));
+
     tests.Add(($"screen New forwards the padded formal argument slots: {artifact}", () => {
         // The five-formal source constructor must have five actual slots even
         // when called with zero or one null. Named reads alone cannot prove it.

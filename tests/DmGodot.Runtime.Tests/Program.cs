@@ -1892,6 +1892,127 @@ foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
                 ReferenceEquals(runtime.GetGlobal("registry_result").Value, registry), "Append failed with exactly one logical slot.");
         }
     }));
+    tests.Add(($"registry removes src in place after its inherited constructor registers it: {artifact}", () => {
+        var runtime = new DmRuntime(CompiledProject.Load(artifact)); runtime.Boot();
+        var registry = Positional("existing");
+        runtime.InvokeGlobal("test_registry_temporary", new DmValue(registry));
+        var member = (DmObject)runtime.GetGlobal("registry_member").Value!;
+        Check(member.Variables["registered_before_return"].Value is 1f && registry.Values.SequenceEqual(new DmValue[] { "existing" }) &&
+            ReferenceEquals(runtime.GetGlobal("registry").Value, registry) && ReferenceEquals(runtime.GetGlobal("registry_alias").Value, registry),
+            "Unregistering src changed the registry identity, skipped registration or removed another entry.");
+        runtime.InvokeGlobal("test_registry_remove_call", new DmValue(member), new DmValue(member));
+        Check(runtime.GetGlobal("registry_result").Value is 17f, "A datum's user-defined Remove was intercepted.");
+    }));
+    tests.Add(($"list -= and Remove match datum identity, order, associations and return values: {artifact}", () => {
+        var runtime = new DmRuntime(CompiledProject.Load(artifact)); runtime.Boot();
+        DmValue Member() { runtime.InvokeGlobal("test_storage_allocate"); return runtime.GetGlobal("storage_last"); }
+        var a = Member(); var b = Member(); var missing = Member();
+        foreach (var call in new[] { "test_registry_remove_argument", "test_registry_remove_local", "test_registry_remove_call" }) {
+            var registry = Positional(a, "other", b, a, DmValue.Null, a, 0, "0");
+            registry.Associations[a] = "target"; registry.Associations[b] = a; registry.Associations["other"] = b;
+            void Remove(DmValue item, bool hit, params DmValue[] expected) {
+                runtime.InvokeGlobal(call, new DmValue(registry), item);
+                var result = runtime.GetGlobal("registry_result");
+                Check(call == "test_registry_remove_call" ? result.Value is float n && n == (hit ? 1 : 0) :
+                    ReferenceEquals(result.Value, registry), "Unexpected removal result for " + call);
+                Check(registry.Values.SequenceEqual(expected) && registry.Get(b).Equals(a) && registry.Get("other").Equals(b),
+                    "Removal changed duplicate ordering or an unrelated association for " + call);
+            }
+            Remove(missing, false, a, "other", b, a, DmValue.Null, a, 0, "0");
+            Check(registry.Get(a).Value is "target", "A miss removed the target's association.");
+            Remove(a, true, a, "other", b, a, DmValue.Null, 0, "0");
+            Check(!registry.Associations.ContainsKey(a), "The first hit must clear the association while earlier duplicates remain.");
+            Remove(a, true, a, "other", b, DmValue.Null, 0, "0");
+            Remove(a, true, "other", b, DmValue.Null, 0, "0");
+            Remove(a, false, "other", b, DmValue.Null, 0, "0");
+        }
+        var empty = Positional();
+        runtime.InvokeGlobal("test_registry_remove_argument", new DmValue(empty), a);
+        Check(ReferenceEquals(runtime.GetGlobal("registry_result").Value, empty), "Empty -= lost the list identity.");
+        runtime.InvokeGlobal("test_registry_remove_call", new DmValue(empty), a);
+        Check(runtime.GetGlobal("registry_result").Value is 0f && empty.Values.Count == 0, "Remove on an empty list must return zero.");
+    }));
+    tests.Add(($"datum removal rejects unsupported operands, references and call shapes before mutation: {artifact}", () => {
+        var json = JsonNode.Parse(File.ReadAllText(artifact))!;
+        var runtime = new DmRuntime(CompiledProject.Parse(json.ToJsonString())); runtime.Boot();
+        runtime.InvokeGlobal("test_storage_allocate"); var member = runtime.GetGlobal("storage_last");
+        var registry = Positional(member); registry.Associations[member] = 7;
+        var receiver = new DmValue(registry);
+        foreach (var call in new[] { "test_registry_remove_argument", "test_registry_remove_call" }) {
+            foreach (var operand in new DmValue[] { DmValue.Null, 1, "key", new(new DmList()), new(new DmAssocList()),
+                new(new DmObject(-1, "/datum")), new(new DmObject(TypeId(json, "/list"), "/list")) })
+                Throws(() => runtime.InvokeGlobal(call, receiver, operand), "single datum object");
+            Throws(() => runtime.InvokeGlobal(call, receiver, new DmValue(new DmObject(TypeId(json, "/datum"), "/other"))), "type identity");
+            Throws(() => runtime.InvokeGlobal(call, new DmValue(new DmAssocList()), member), "not implemented");
+        }
+        var holder = Positional(receiver);
+        runtime.InvokeGlobal("test_cache_allocate"); var obj = runtime.GetGlobal("cache_last");
+        ((DmObject)obj.Value!).Variables["items"] = receiver;
+        Throws(() => runtime.InvokeGlobal("test_registry_remove_index", new DmValue(holder), member), "argument, local or global");
+        Throws(() => runtime.InvokeGlobal("test_registry_remove_field", obj, member), "argument, local or global");
+        foreach (var proc in new[] { "test_registry_remove_pair", "test_registry_remove_no_args", "test_registry_remove_named" })
+            Throws(() => runtime.InvokeGlobal(proc, receiver, member), "one positional datum argument");
+        Throws(() => runtime.InvokeGlobal("test_registry_find_call", receiver, member), "Cannot call method 'Find'");
+        Check(ReferenceEquals(holder.Values[0].Value, registry) && ReferenceEquals(((DmObject)obj.Value!).Variables["items"].Value, registry) &&
+            registry.Values.SequenceEqual(new[] { member }) && registry.Associations.Count == 1 && registry.Get(member).Value is 7f &&
+            runtime.GetGlobal("registry_result").IsNull, "Rejected removal changed a list, alias, association or destination.");
+        // The public host dictionary can contain a non-DM key alongside the target.
+        var unexpected = new SubtractionHostValue();
+        registry.Associations[new DmValue(unexpected)] = "other";
+        unexpected.EqualityCalls = unexpected.HashCalls = 0;
+        foreach (var call in new[] { "test_registry_remove_argument", "test_registry_remove_call" }) {
+            Throws(() => runtime.InvokeGlobal(call, receiver, member), "association key representation");
+            Check(unexpected.EqualityCalls == 0 && unexpected.HashCalls == 0 && registry.Associations.Count == 2 &&
+                registry.Values.Single().Equals(member) && runtime.GetGlobal("registry_result").IsNull &&
+                registry.Associations.Any(pair => ReferenceEquals(pair.Key.Value, member.Value) && pair.Value.Value is 7f),
+                "A rejected association key invoked host equality, mutated the registry or assigned a result.");
+        }
+    }));
+    tests.Add(($"datum removal reserves the search, suffix shift and dictionary work before mutation: {artifact}", () => {
+        var runtime = new DmRuntime(CompiledProject.Load(artifact)) { InstructionBudget = 100 }; runtime.Boot();
+        runtime.InvokeGlobal("test_storage_allocate"); var member = runtime.GetGlobal("storage_last");
+        foreach (var call in new[] { "test_registry_remove_argument", "test_registry_remove_call" }) {
+            var expensiveScan = Positional(Enumerable.Repeat(DmValue.Null, 160).ToArray());
+            var expensiveShift = Positional(member);
+            expensiveShift.Values.AddRange(Enumerable.Repeat(DmValue.Null, 60));
+            var sparse = Positional(member);
+            sparse.Associations.EnsureCapacity(200);
+            foreach (var list in new[] { expensiveScan, expensiveShift, sparse }) {
+                list.Associations[member] = "keep";
+                var before = list.Values.ToArray();
+                var lastResult = runtime.GetGlobal("registry_result");
+                Throws(() => runtime.InvokeGlobal(call, new DmValue(list), member), "budget exhausted during list removal");
+                Check(list.Values.SequenceEqual(before) && list.Associations.Count == 1 && list.Get(member).Value is "keep" &&
+                    lastResult.Equals(runtime.GetGlobal("registry_result")), "Exhaustion partly removed the entry or its association.");
+            }
+            expensiveShift.Values.Add(member);
+            runtime.InvokeGlobal(call, new DmValue(expensiveShift), member);
+            Check(expensiveShift.Values.Count == 61 && expensiveShift.Values[0].Equals(member) && expensiveShift.Associations.Count == 0,
+                "A cheap tail removal failed in the same allowance.");
+        }
+    }));
+    tests.Add(($"list Remove requires the canonical single-argument native declaration: {artifact}", () => {
+        foreach (var change in new[] { "executable", "arguments", "owner", "duplicate" }) {
+            var json = JsonNode.Parse(File.ReadAllText(artifact))!;
+            var listId = TypeId(json, "/list");
+            var procs = json["Procs"]!.AsArray();
+            var chain = json["Types"]![listId]!["Procs"]!.AsArray().Single(c =>
+                procs[c![0]!.GetValue<int>()]!["Name"]!.GetValue<string>() == "Remove")!.AsArray();
+            var id = chain[0]!.GetValue<int>(); var native = procs[id]!;
+            switch (change) {
+                case "executable": native["Bytecode"] = Convert.ToBase64String([(byte)DreamProcOpcode.PushNull, (byte)DreamProcOpcode.Return]); break;
+                case "arguments": native["Arguments"]![0]!["Name"] = "other"; break;
+                case "owner": native["OwningTypeId"] = TypeId(json, "/datum"); break;
+                default: chain.Add(id); break;
+            }
+            var runtime = new DmRuntime(CompiledProject.Parse(json.ToJsonString())); runtime.Boot();
+            runtime.InvokeGlobal("test_storage_allocate"); var member = runtime.GetGlobal("storage_last");
+            var registry = Positional(member);
+            Throws(() => runtime.InvokeGlobal("test_registry_remove_call", new DmValue(registry), member), "native /list/Remove");
+            Check(registry.Values.Single().Equals(member) && runtime.GetGlobal("registry_result").IsNull,
+                "A noncanonical list method changed the list or published a result.");
+        }
+    }));
     tests.Add(($"ordinary subtraction removes the last occurrence once per RHS entry: {artifact}", () => {
         var runtime = new DmRuntime(CompiledProject.Load(artifact)); runtime.Boot();
         DmList Subtract(DmList a, DmValue b) {

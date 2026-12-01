@@ -22,6 +22,7 @@ public sealed class CompiledProject {
         name is "isarea" or "isturf" or "ismob" or "isobj" or "isloc" or "ismovable";
     internal bool IsBoundAtomPredicate(int id) => _nativeAtomPredicates.Contains(id);
 
+    internal bool HasNativeListRemove { get; }
     internal int NativeMatrixProcId { get; } = -1;
     public string SourcePath { get; }
 
@@ -46,6 +47,13 @@ public sealed class CompiledProject {
             if (type.Path == "/matrix") MatrixTypeId = i;
             foreach (var id in (type.Procs ?? []).SelectMany(p => p).Concat(type.InitProc is int init ? [init] : []))
                 CheckProc(id);
+            if (type.Path == "/list" && type.Parent == 0 && data.Types[0] is { Path: "/", Parent: null }) {
+                // A differently shaped or overridden declaration cannot use the built-in handler.
+                var matches = (type.Procs ?? []).Where(chain => chain.Any(id => data.Procs[id].Name == "Remove")).Take(2).ToArray();
+                HasNativeListRemove = matches is [[var method]] && data.Procs[method] is
+                    { Bytecode.Length: 0, SourceInfo.Length: 0, Attributes: 0, MaxVariableId: 0, Arguments: [{ Name: "Item1" }] }
+                    && data.Procs[method].OwningTypeId == i;
+            }
         }
         Dictionary<string, int> predicateIds = new(StringComparer.Ordinal);
         var sawMatrix = false;

@@ -171,6 +171,13 @@ revision and opcode hash are checked separately by the build tooling and loader.
   The expression returns the same list and aliases see the mutation. Before
   changing the list, the runtime charges one logical slot and the work to
   validate the object, store the reference and grow the backing array if full.
+- An ordinary list supports removing a single datum by identity. In an argument,
+  local or global variable, `L -= datum` returns the same list. The built-in
+  `L.Remove(datum)` returns 1 on a match and 0 on a miss. Both forms remove the
+  last matching entry and clear its association even when an earlier copy of
+  the key remains. Other entries keep their order and associations. Aliases see
+  the change. Search, suffix shifts and association-table work consume the
+  instruction budget before mutation. A rejected operation leaves the list intact.
 - Strict associative list literals (`alist`) use a separate reference-identity value.
   Every constructor pair is a dictionary entry, including null keys. Numeric keys are
   exact float32 values, never positional indices: zero, negative values, fractions,
@@ -433,7 +440,7 @@ type holds two integer links. On first use, the runtime fills the links in rever
 ID order, at most 256 type records per locked batch. It exposes the index to
 traversal only after all records have been processed. The normal call completes
 synchronously. Index construction and traversal execute no DM callbacks.
-Compound list removal (-=) remains unsupported. Semantics follow pinned
+The type query follows pinned
 [NativeRoot.typesof](https://github.com/OpenDreamProject/OpenDream/blob/846775a06b8fa4639772cb3e759adcc0133d9711/OpenDreamRuntime/Procs/Native/DreamProcNativeRoot.cs)
 and ObjectTree descendant traversal; this is not complete reflection support.
 
@@ -457,7 +464,7 @@ custom object subtraction remain unsupported. Numeric/null arithmetic is unchang
 Copies charge one list plus positional slots and each unique live association pair
 before growth. Copy work, comparisons and RemoveAt suffix shifts consume the
 instruction budget. Failure does not publish a partial result, and both budgets
-retain their existing public execution boundaries. This does not implement -=.
+retain their existing public execution boundaries.
 
 Subtraction charges UTF-16 text work for strings and resource/type-reference paths
 before hashing and equal-length comparisons, including dictionary collisions.

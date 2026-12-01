@@ -1094,11 +1094,7 @@ public sealed partial class DmRuntime {
         for (int? current = typeId; current is not null; current = Data.Types[current.Value].Parent) {
             var path = Data.Types[current.Value].Path;
             if (path == "/datum") datum = true;
-            if (path is "/atom" or "/world" or "/client" or "/list" or "/savefile" or "/icon" or
-                "/matrix" or "/regex" or "/filter" or "/sound" or "/image" or "/mutable_appearance" or
-                "/generator" or "/particles" or "/database" or "/database/query" or
-                "/vector" or "/callee" or "/exception" or "/alist")
-                return false;
+            if (CompiledProject.HasNativeDatumStorage(path)) return false;
         }
         return datum;
     }
@@ -1113,7 +1109,7 @@ public sealed partial class DmRuntime {
         if (typeId < 0 || typeId >= Data.Types.Length) throw new CompatibilityException("Invalid construction type ID.");
         if (fiber.ConstructingNullspaceMovable)
             throw new CompatibilityException("Nested object construction during null-location movable construction is not implemented.");
-        var isScreen = typeId == Project.NullspaceScreenTypeId;
+        var isScreen = Project.NullspaceScreenTypeId >= 0 && Data.Types[typeId].HasScreenAncestor;
         if (Data.Types[typeId].IsMobSubtype || isScreen) {
             if (!_advancingOwnedGlobals)
                 throw new CompatibilityException($"Construction of native/atom type {Data.Types[typeId].Path} is not implemented outside owned global initialization.");
@@ -1180,7 +1176,7 @@ public sealed partial class DmRuntime {
                     }
                     if (next is not null)
                         PushCall(fiber, next, construction.Instance, construction.Stage == 1 ? [] : frame.Arguments,
-                            frame.Usr, mobNew: fiber.ConstructingNullspaceMovable && construction.Stage == 2 && Data.Types[construction.Instance.TypeId].IsMobSubtype);
+                            frame.Usr, movableNew: fiber.ConstructingNullspaceMovable && construction.Stage == 2);
                     continue;
                 }
                 if (offset == frame.Reader.Length) { Return(fiber, frame.Result); continue; }
@@ -1262,7 +1258,7 @@ public sealed partial class DmRuntime {
                         } else {
                             if (!fiber.ConstructingNullspaceMovable && proc.Bytecode is not { Length: > 0 } && !CanExecuteEmpty(proc, src))
                                 throw new CompatibilityException($"Native proc '{proc.Name}' is not implemented.");
-                            PushCall(fiber, proc, src, args, frame.Usr, mobNew: frame.MobNew && reference.Kind == 6);
+                            PushCall(fiber, proc, src, args, frame.Usr, movableNew: frame.MovableNew && reference.Kind == 6);
                         }
                         break;
                     }
@@ -2230,9 +2226,9 @@ public sealed partial class DmRuntime {
         }
     }
     private sealed class Frame {
-        // Set on the owned mob's New frame and its super calls. Spawned copies
+        // Set on the owned movable's New frame and its super calls. Spawned copies
         // and ordinary helper calls do not inherit constructor privileges.
-        public bool MobNew;
+        public bool MovableNew;
         public Construction? Construction;
         public Procedure Proc { get; }
         public ByteReader Reader { get; }

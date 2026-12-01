@@ -4856,6 +4856,27 @@ foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
             configure?.Invoke(json);
         });
 
+    const string maskPath = "/obj/screen/fixture_mask";
+    CompiledProject MaskKind(string path, string? mode = null, Action<JsonNode>? configure = null) =>
+        ScreenProject("test_mask_kind", mode, json => {
+            configure?.Invoke(json);
+            var names = json["Globals"]!["Names"]!.AsArray().Select(node => node!.GetValue<string>()).ToList();
+            json["Globals"]!["Globals"]![names.IndexOf("mask_kind").ToString()] =
+                new JsonObject { ["type"] = 1, ["value"] = TypeId(json, path) };
+        });
+
+    JsonNode ForwardSlots(JsonNode json, string ownerPath, string method) {
+        var owner = TypeId(json, ownerPath);
+        var procs = json["Procs"]!.AsArray();
+        var target = procs.Single(p => p!["OwningTypeId"]?.GetValue<int>() == owner && p["Name"]!.GetValue<string>() == method)!;
+        var split = procs.Select((p, id) => (p, id)).Single(item => item.p!["Name"]!.GetValue<string>() == "splittext" &&
+            (item.p["OwningTypeId"]?.GetValue<int>() ?? 0) == 0).id;
+        target["Bytecode"] = Convert.ToBase64String([(byte)DreamProcOpcode.Call, 11,
+            .. BitConverter.GetBytes(split), 4, 0, 0, 0, 0, (byte)DreamProcOpcode.Return]);
+        target["SourceInfo"] = new JsonArray();
+        return target;
+    }
+
     tests.Add(($"HUD datum creates and retains independent null-location screen objects: {artifact}", () => {
         var project = ScreenProject();
         using var session = new DmStartupSession(project);
@@ -4952,7 +4973,7 @@ foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
             ("screen_loc", 7), ("screen_loc", "bad\nlocation"), ("screen_loc", "4-1"),
             ("screen_loc", new string('x', 28)), ("screen_loc", "4,1 "), ("icon_state", "é"),
             ("icon_state", "bad,state"), ("icon_state", " leading"), ("icon_state", new string('x', 16)),
-            ("layer", 0.5f), ("layer", 32), ("plane", -2), ("mouse_opacity", 3)
+            ("plane", 0.5f), ("layer", -1.5f), ("layer", 32), ("plane", -2), ("mouse_opacity", 3)
         }) Throws(() => Set(name, value), "screen object." + name);
         Check(View(hud.Variables["first_alias"]).SequenceEqual(expected), "A rejected field write changed the HUD.");
         Set("screen_loc", "ordinary invalid coordinate"); Set("icon_state", "arbitrary-state");
@@ -5003,17 +5024,9 @@ foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
         // arguments, and a sixth synthetic formal crosses its arity limit.
         foreach (var extra in new[] { false, true }) {
             var project = ScreenProject(configure: json => {
-                var procs = json["Procs"]!.AsArray();
-                var owner = TypeId(json, "/obj/screen");
-                var ctor = procs.Single(p => p!["OwningTypeId"]?.GetValue<int>() == owner && p["Name"]!.GetValue<string>() == "New")!;
-                var args = ctor["Arguments"]!.AsArray();
+                var args = ForwardSlots(json, "/obj/screen", "New")["Arguments"]!.AsArray();
                 Check(args.Count == 5, "Expected Civ13-shaped screen constructor.");
                 if (extra) args.Add(new JsonObject { ["Name"] = "sixth" });
-                var split = procs.Select((p, id) => (p, id)).Single(item => item.p!["Name"]!.GetValue<string>() == "splittext" &&
-                    (item.p["OwningTypeId"]?.GetValue<int>() ?? 0) == 0).id;
-                ctor["Bytecode"] = Convert.ToBase64String([(byte)DreamProcOpcode.Call, 11,
-                    .. BitConverter.GetBytes(split), 4, 0, 0, 0, 0, (byte)DreamProcOpcode.Return]);
-                ctor["SourceInfo"] = new JsonArray();
             });
             using var session = new DmStartupSession(project);
             if (extra) {
@@ -5073,6 +5086,137 @@ foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
             "Fresh startup inherited a partial screen world.");
     }));
 
+    tests.Add(($"inherited screen New sees the effective child defaults and distinct nullspace objects: {artifact}", () => {
+        const string file = "icons/sign.dmi";
+        var resources = JsonNode.Parse(File.ReadAllText(artifact))!["Resources"]!.AsArray().Select(node => node!.GetValue<string>()).ToArray();
+        var token = resources.Single(name => name.EndsWith("/" + file, StringComparison.Ordinal));
+        var project = ScreenProject("test_mask_pair", "observe mask");
+        var binding = new DmMapIconBinding(Array.IndexOf(resources, token), token, file);
+        using var denied = new DmStartupSession(project);
+        Throws(() => denied.Advance(), "approved DMI");
+        Check(denied.LogCount == 0 && denied.PendingThreads == 0, "Unapproved inherited icon escaped its first New read.");
+        StartupError<InvalidOperationException>(() => denied.Advance());
+        using var session = new DmStartupSession(project, mapIcons: new DmMapIconInventory(project, new DmFileInventory([file]), [binding]));
+        Check(session.Advance() is null && session.LogCount == 3, "Mask globals did not finish privately.");
+        var runtime = session.Advance() ?? throw new Exception("Completed mask startup did not publish.");
+        var first = runtime.GetGlobal("mask_first"); var twin = runtime.GetGlobal("mask_twin"); var alias = runtime.GetGlobal("mask_alias");
+        Check(!ReferenceEquals(first.Value, twin.Value) && !ReferenceEquals(twin.Value, alias.Value) &&
+            ReferenceEquals(alias.Value, runtime.GetGlobal("last_screen").Value) && runtime.MapEntities.Count == 0,
+            "Zero-loc masks or a dynamically constructed alias lost identity.");
+        foreach (var (value, path, parent, state) in new[] { (first, maskPath, "/obj/screen", "blank"),
+            (twin, maskPath, "/obj/screen", "blank"), (alias, "/datum/mask_alias", maskPath + "/deep", "deep") }) {
+            var obj = (DmObject)value.Value!;
+            var seen = (DmList)obj.Variables["appearance_in_new"].Value!;
+            Check(seen.Values[0] == value && seen.Values[1].Value is DmTypeReference type && type.Path == path &&
+                seen.Values[2].Value is DmTypeReference parentType && parentType.Path == parent &&
+                seen.Values.Skip(3).SequenceEqual(new DmValue[] { new(new DmResource(token)), state,
+                    "WEST,SOUTH to EAST,NORTH", 17.1f, 15, 0, "gas mask" }), "Inherited New saw wrong child metadata or defaults.");
+            var entry = (DmList)obj.Variables["new_seen"].Value!;
+            Check(entry.Values.Take(9).SequenceEqual(new DmValue[] { value, DmValue.Null, 0, 0, 0, 1, 1, 0, "screen initial" }),
+                "Mask initializer, loc, coordinates or world membership differed from native at New.");
+            runtime.InvokeGlobal("test_screen_view", value);
+            var after = (DmList)runtime.GetGlobal("after_screen_new").Value!;
+            Check(after.Values[2].Value as string == (value == first ? "gasmask" : state) &&
+                after.Values[3].Value is float layer && layer == (value == first ? 17f : 17.1f),
+                "Instance rewrite lost native layer precision or mutated a sibling.");
+        }
+        foreach (var n in new[] { -0.5f, 17.1f, 30.75f }) {
+            runtime.InvokeGlobal("test_screen_appearance_field", first, "layer", n);
+            runtime.InvokeGlobal("test_screen_view", first);
+            Check(((DmList)runtime.GetGlobal("after_screen_new").Value!).Values[3].Value is float actual && actual == n, "Fractional layer changed.");
+        }
+        foreach (var name in new DmValue[] { "", " ", " Middle A2 ", new string('n', 27), DmValue.Null }) {
+            runtime.InvokeGlobal("test_mask_set_name", first, name);
+            runtime.InvokeGlobal("test_mask_name", first);
+            Check(runtime.GetGlobal("after_screen_new") == name, "A screen name lost padding, empty text, or an explicit null.");
+        }
+        foreach (var invalid in new DmValue[] { "a-b", "bad\nname", "é", new string('n', 28), 1 })
+            Throws(() => runtime.InvokeGlobal("test_mask_set_name", first, invalid), "screen object.name");
+        runtime.InvokeGlobal("test_mask_name", first);
+        Check(runtime.GetGlobal("after_screen_new").IsNull, "A rejected screen name changed the instance.");
+        runtime.InvokeGlobal("test_mask_name", twin);
+        Check(runtime.GetGlobal("after_screen_new").Value is "gas mask", "A name write changed an untouched sibling.");
+        Throws(() => runtime.InvokeGlobal("test_mask_kind"), "outside owned global initialization");
+    }));
+
+    tests.Add(($"screen subtype New follows actual super calls and pads constructor frames only: {artifact}", () => {
+        foreach (var (suffix, trace) in new[] {
+            ("/middle/child", new[] { "child enter", "middle enter", "screen New", "middle exit", "child exit" }),
+            ("/middle/inherited", new[] { "middle enter", "screen New", "middle exit" }), ("/middle/skip", new[] { "skip" })
+        }) {
+            using var session = new DmStartupSession(MaskKind(maskPath + suffix));
+            Check(session.Advance() is null, "Constructor published early.");
+            var runtime = session.Advance() ?? throw new Exception("Screen subtype startup failed to publish.");
+            Check(runtime.Logs.Select(log => log.Text).SequenceEqual(trace.Append("world-started")) &&
+                runtime.GetGlobal("mask_first").Value is DmObject { TypePath: var path } && path == maskPath + suffix,
+                "Wrong src or constructor order for " + suffix);
+        }
+        foreach (var mode in new[] { "five", "six", "plain method" }) {
+            var target = maskPath + "/middle/child";
+            var project = MaskKind(target, mode, json => {
+                var proc = mode == "plain method" ? ForwardSlots(json, target, "ordinary_slots") : ForwardSlots(json, "/obj/screen", "New");
+                if (mode == "six") proc["Arguments"]!.AsArray().Add(new JsonObject { ["Name"] = "sixth" });
+            });
+            using var session = new DmStartupSession(project);
+            if (mode == "five") Check(session.Advance() is null && session.Advance() is not null, "Super lost the five base slots.");
+            else Throws(() => session.Advance(), "splittext requires two to five arguments");
+        }
+    }));
+
+    tests.Add(($"layered screen initializers precede New and isolate each nested list: {artifact}", () => {
+        using var session = new DmStartupSession(ScreenProject("test_mask_lists"));
+        Check(session.Advance() is null, "Partial list defaults escaped during initialization.");
+        var runtime = session.Advance() ?? throw new Exception("Completed screen initializers did not publish.");
+        var a = (DmObject)runtime.GetGlobal("mask_first").Value!; var b = (DmObject)runtime.GetGlobal("mask_twin").Value!;
+        foreach (var obj in new[] { a, b }) Check(((DmList)obj.Variables["new_seen"].Value!).Values[8].Value is "leaf",
+            "The effective leaf marker was missing at inherited New.");
+        foreach (var (field, original) in new[] { ("middle_marks", "middle"), ("leaf_marks", "leaf") }) {
+            var outerA = (DmList)a.Variables[field].Value!; var outerB = (DmList)b.Variables[field].Value!;
+            var innerA = (DmList)outerA.Values.Single().Value!; var innerB = (DmList)outerB.Values.Single().Value!;
+            Check(!ReferenceEquals(outerA, outerB) && !ReferenceEquals(innerA, innerB) &&
+                innerA.Values.Single().Value as string == "edited " + original && innerB.Values.Single().Value as string == original,
+                "Initializer shared or failed to populate " + field);
+        }
+        Check(((DmList)b.Variables["marker"].Value!).Values.Single().Value is "leaf", "Writing the first marker changed the second.");
+    }));
+
+    tests.Add(($"screen subtype admission follows canonical ancestry and retains bounded failures: {artifact}", () => {
+        // Use an existing earlier type ID to exercise a parent link pointing
+        // forward past the canonical screen ID, as allowed by the wire format.
+        const string alias = "/datum/storage_only";
+        using var early = new DmStartupSession(MaskKind(alias, configure: json => {
+            int id = TypeId(json, alias); Check(id < TypeId(json, "/obj/screen"), "Expected an earlier wire slot.");
+            json["Types"]![id]!["Parent"] = TypeId(json, maskPath);
+        }));
+        Check(early.Advance() is null && early.Advance() is { } published &&
+            ReferenceEquals(published.GetGlobal("last_screen").Value, published.GetGlobal("mask_first").Value),
+            "True screen ancestry depended on type ID ordering.");
+        using var implicitName = new DmStartupSession(MaskKind(maskPath + "/null_name"));
+        Check(implicitName.Advance() is null, "Unread implicit name blocked construction.");
+        var namedWorld = implicitName.Advance() ?? throw new Exception("Screen with unread implicit name did not publish.");
+        var named = namedWorld.GetGlobal("mask_first");
+        Throws(() => namedWorld.InvokeGlobal("test_mask_name", named), "implicit screen name");
+        namedWorld.InvokeGlobal("test_mask_set_name", named, "override");
+        Throws(() => namedWorld.InvokeGlobal("test_mask_set_name", named, DmValue.Null), "implicit screen name");
+        namedWorld.InvokeGlobal("test_mask_name", named);
+        Check(namedWorld.GetGlobal("after_screen_new").Value is "override", "Rejected implicit name restored a fabricated value.");
+
+        using var nativeList = new DmStartupSession(MaskKind("/list", configure: json => {
+            json["Types"]![TypeId(json, "/list")]!["Parent"] = TypeId(json, maskPath);
+        }));
+        Throws(() => nativeList.Advance(), "native/atom type");
+        var expensive = MaskKind(maskPath, configure: json => {
+            json["Types"]![TypeId(json, maskPath)]!["Variables"]!["large_default"] = new string('v', DmRuntime.DefaultInstructionBudget);
+        });
+        foreach (var (project, reason) in new[] { (expensive, "budget exhausted"),
+            (MaskKind(maskPath + "/invalid_init"), "Nested object construction"), (MaskKind(maskPath, "spawn"), "mob's New") }) {
+            using var failed = new DmStartupSession(project);
+            Throws(() => failed.Advance(), reason);
+            Check(failed.PendingThreads == 0 && failed.LogCount == (reason == "mob's New" ? 1 : 0), "Failed constructor escaped its prefix.");
+            StartupError<InvalidOperationException>(() => failed.Advance());
+        }
+    }));
+
     tests.Add(($"a reparented /obj/screen retains the existing constructor of its actual type: {artifact}", () => {
         var mobProject = ScreenProject(globals: "test_screen_one", mode: "spawn", configure: json => {
             json["Types"]![TypeId(json, "/obj/screen")]!["Parent"] = TypeId(json, "/mob");
@@ -5114,7 +5258,7 @@ foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
         foreach (var (proc, diagnostic, logs) in new[] {
             ("test_screen_place", "no arguments or one positional null", 1),
             ("test_screen_extra_arg", "no arguments or one positional null", 0),
-            ("test_screen_subtype", "native/atom type", 0), ("test_native_creation_error", "native/atom type", 0) }) {
+            ("test_screen_ordinary_obj", "native/atom type", 0), ("test_native_creation_error", "native/atom type", 0) }) {
             using var session = new DmStartupSession(ScreenProject(proc));
             Throws(() => session.Advance(), diagnostic);
             Check(session.LogCount == logs && session.PendingThreads == 0, "Unsupported form ran another constructor.");

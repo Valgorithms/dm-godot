@@ -853,6 +853,10 @@ var/list/deferred_capture
 /proc/test_registry_find_call(list/target, item)
     registry_result = target.Find(item)
 
+// The lexical path deliberately differs from the effective parent hierarchy.
+/datum/mask_alias
+    parent_type = /obj/screen/fixture_mask/deep
+
 var/datum/offmap_hud/fixture_hud
 var/mob/nullspace_probe/hud_mob
 var/obj/screen/last_screen
@@ -864,10 +868,13 @@ var/screen_mode
     var/list/marker = list("screen initial")
     var/list/init_seen
     var/list/new_seen
+    var/list/appearance_in_new
     var/mob/parentmob
     New(new_name, new_screen_loc, mob/new_parentmob, new_icon, new_state)
         parentmob = new_parentmob
         new_seen = list(src, loc, x, y, z, (src in world), (src in world.contents), opacity, marker[1], new_name, new_screen_loc, parentmob, new_icon, new_state)
+        if(screen_mode == "observe mask")
+            appearance_in_new = list(src, type, parent_type, icon, icon_state, screen_loc, layer, plane, mouse_opacity, name)
         last_screen = src
         world << "screen New"
         if(screen_mode == "spawn")
@@ -888,7 +895,8 @@ var/screen_mode
     init_seen = list(src, loc, x, y, z, (src in world), (src in world.contents), opacity, marker)
     marker = list("screen initial")
 
-/obj/screen/unverified_child
+/obj/screen/ordinary_obj
+    parent_type = /obj
 
 /datum/offmap_hud
     var/obj/screen/first
@@ -946,8 +954,8 @@ var/screen_mode
 /proc/test_screen_extra_arg()
     new /obj/screen(null, null)
 
-/proc/test_screen_subtype()
-    new /obj/screen/unverified_child
+/proc/test_screen_ordinary_obj()
+    new /obj/screen/ordinary_obj
 
 var/list/after_screen_new
 
@@ -989,3 +997,85 @@ var/rand_result = "untouched"
 /proc/test_rand_override()
     rand_result = 37
     return 37
+
+var/obj/screen/mask_first
+var/obj/screen/mask_twin
+var/obj/screen/mask_alias
+var/mask_kind = /obj/screen/fixture_mask
+
+/obj/screen/fixture_mask
+    name = "gas mask"
+    icon = 'icons/sign.dmi'
+    icon_state = "blank"
+    screen_loc = "WEST,SOUTH to EAST,NORTH"
+    layer = 17.1
+    mouse_opacity = 0
+
+/obj/screen/fixture_mask/deep
+    icon_state = "deep"
+
+/obj/screen/fixture_mask/middle
+    New()
+        world << "middle enter"
+        ..()
+        world << "middle exit"
+
+/obj/screen/fixture_mask/middle/child
+    New(ignored)
+        world << "child enter"
+        if(screen_mode == "plain method")
+            ordinary_slots()
+        ..()
+        world << "child exit"
+
+    proc/ordinary_slots(a, b, c, d, e)
+        return
+
+/obj/screen/fixture_mask/middle/inherited
+
+/obj/screen/fixture_mask/middle/skip
+    New()
+        world << "skip"
+
+/obj/screen/fixture_mask/own_init
+    marker = list("middle")
+    var/list/middle_marks = list(list("middle"))
+
+/obj/screen/fixture_mask/own_init/leaf
+    marker = list("leaf")
+    var/list/leaf_marks = list(list("leaf"))
+
+/obj/screen/fixture_mask/invalid_init
+    var/datum/storage_only/nested = new()
+
+/obj/screen/fixture_mask/null_name
+    name = null
+
+/proc/test_mask_pair()
+    mask_first = new /obj/screen/fixture_mask()
+    mask_twin = new /obj/screen/fixture_mask(null)
+    var/kind = /datum/mask_alias
+    mask_alias = new kind()
+    mask_first.marker[1] = "edited"
+    mask_first.icon_state = "gasmask"
+    mask_first.layer = 17
+
+/proc/test_mask_kind()
+    mask_first = new mask_kind()
+
+/proc/test_mask_lists()
+    var/obj/screen/fixture_mask/own_init/leaf/a = new
+    var/obj/screen/fixture_mask/own_init/leaf/b = new(null)
+    mask_first = a
+    mask_twin = b
+    a.marker[1] = "edited"
+    var/list/middle_inner = a.middle_marks[1]
+    var/list/leaf_inner = a.leaf_marks[1]
+    middle_inner[1] = "edited middle"
+    leaf_inner[1] = "edited leaf"
+
+/proc/test_mask_name(obj/screen/subject)
+    after_screen_new = subject.name
+
+/proc/test_mask_set_name(obj/screen/subject, value)
+    subject.name = value

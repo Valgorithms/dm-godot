@@ -234,13 +234,19 @@ revision and opcode hash are checked separately by the build tooling and loader.
   raise compatibility errors. Located mobs, dynamic mob creation after global
   initialization, and creation through the unowned `DmRuntime.Boot()` entry
   point remain outside this subset.
-- An owned global initializer can construct an exact `/obj/screen` whose direct
-  parent is `/obj`, with an omitted location or one positional null. The screen
-  has zero coordinates, a null location and world membership before its type
-  initializer and `New` run. A per-runtime identity token lets the runtime
-  check membership without retaining the screen. The most-derived `New`
-  receives nulls for omitted formal arguments. Its DM body determines whether
-  the parent constructor runs. Initializers create fresh per-instance lists.
+- An owned global initializer can construct `/obj/screen` and its descendants
+  with an omitted location or one positional null. Eligibility follows the
+  compiler's parent IDs back to the canonical `/obj/screen` under `/obj`,
+  including types that set `parent_type` explicitly. Native types that need
+  their own storage keep their existing construction rules. Each screen starts with
+  its most-derived defaults, zero coordinates, a null location and world
+  membership before its initializer and `New` run. A per-runtime identity
+  token lets the runtime check membership without retaining the screen.
+  Dispatch starts at the most-derived `New`. A call to `..()` invokes the
+  parent on the same instance. Each constructor receives nulls for omitted
+  formal arguments. Compiler-generated initializers run in inheritance order,
+  from base to child, and can create fresh per-instance lists. The same work
+  budget and restrictions on constructor yields and nested construction apply.
   A rejected or cancelled startup discards the candidate world.
   The screen's `icon` accepts null or the identity of a DMI approved in the
   project's resource inventory. Reading a non-null default also checks the
@@ -248,8 +254,14 @@ revision and opcode hash are checked separately by the build tooling and loader.
   interior spaces. `icon_state` also accepts hyphens and has a 15-character
   limit. `screen_loc` also accepts commas and has a 27-character limit.
   Both accept null. Empty text clears `screen_loc` and stays empty in `icon_state`.
-  `layer` and `plane` accept integers from −1 through 31, and `mouse_opacity`
-  accepts 0, 1 or 2. The runtime stores these fields per instance and charges
+  Screen `name` accepts up to 27 ASCII letters, digits and spaces, preserving
+  padding and empty text. An instance whose type declares a textual name can
+  also be given a null name. BYOND can derive a default name from the type
+  when its declaration is null. For this case the runtime accepts a text
+  replacement and rejects reads or assignments of null.
+  `layer` accepts finite numbers from −1 through 31, including fractional
+  layers. `plane` accepts integers in that range, and `mouse_opacity` accepts
+  0, 1 or 2. The runtime stores these fields per instance and charges
   validation to the work allowance. Client screen placement and rendering
   require separate support.
 - Dispatches positional instance-method calls against the receiver\'s actual type,
@@ -347,7 +359,7 @@ Enter/Exit, or collision callbacks. Executable world/turf type
 initializers and area/movable initializers outside the local-literal subset, sparse/overlapping maps, unsupported map entity overrides and all map area overrides are rejected
 rather than silently ignored. Static identities are eagerly allocated before New;
 contents/type enumeration remains unavailable. Dynamic atom creation is limited
-to null-location mobs and exact `/obj/screen` objects during owned global initialization. The default area is retained
+to null-location mobs and the screen types described above during owned global initialization. The default area is retained
 and receives New even when no cell uses it, provided the map has at least one z level. Static loc links are readable (movable to turf, turf to area, area to null).
 Single-z area coordinates use the lowest turf by y, then x; coordinate reads on areas
 spanning multiple z levels fail explicitly because pinned upstream cross-z cache behavior

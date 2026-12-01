@@ -51,12 +51,24 @@ public sealed partial class DmRuntime {
         PushFrame(fiber, frame);
     }
 
-    private void ReserveMobSpawn(Frame frame, float delay, int jump) {
-        if (!frame.MovableNew || frame.Src is not { NullspaceSlot: > 0 })
-            throw new CompatibilityException("Constructor spawn is only implemented directly in the mob's New or its super call.");
-        if (delay <= 0 || delay != MathF.Truncate(delay) || (double)delay > int.MaxValue ||
-            World.GetVariableOrDefault("tick_lag").Value is not 1f || World.GetVariableOrDefault("fps").Value is not 10f)
-            throw new CompatibilityException("Constructor spawn requires a positive whole-decisecond delay at ten ticks per second.");
+    private double ReserveMovableSpawn(Frame frame, float delay, int jump) {
+        var tenTicksPerSecond = World.GetVariableOrDefault("tick_lag").Value is 1f && World.GetVariableOrDefault("fps").Value is 10f;
+        double due;
+        if (frame.CanQueueScreenTimer) {
+            if (!tenTicksPerSecond || delay is <= 0 or > 1)
+                throw new CompatibilityException("Screen helper spawn requires a positive delay of at most one tick at ten ticks per second.");
+            // A positive sub-tick delay wakes on the next tick. Keep identical
+            // due times so the queue's insertion sequence breaks ties.
+            due = Time + 1;
+            if (!double.IsFinite(due) || due - Time != 1)
+                throw new CompatibilityException("The next screen timer tick cannot be represented.");
+        } else {
+            if (!frame.MovableNew || frame.Src is not { NullspaceSlot: > 0 })
+                throw new CompatibilityException("Constructor spawn requires the mob's New frame, its super, or a direct screen helper with an unused timer.");
+            if (!tenTicksPerSecond || delay <= 0 || delay != MathF.Truncate(delay) || (double)delay > int.MaxValue)
+                throw new CompatibilityException("Constructor spawn requires a positive whole-decisecond delay at ten ticks per second.");
+            due = Time + delay;
+        }
         if (frame.Stack.Count != 0 || jump <= frame.Reader.Position)
             throw new CompatibilityException("Constructor spawn requires an empty expression stack and a forward parent continuation.");
 
@@ -71,13 +83,33 @@ public sealed partial class DmRuntime {
             capacity = (int)Math.Min(Array.MaxLength, Math.Max(4L, 2L * capacity));
             work += (long)capacity + _queue.Count;
         }
-        ChargeWork(work, "null-location mob spawn");
+        ChargeWork(work, frame.CanQueueScreenTimer ? "screen helper spawn" : "null-location mob spawn");
         _queue.EnsureCapacity(capacity);
+        return due;
     }
 
-    private void PushCall(Fiber fiber, Procedure proc, DmObject? src, DmValue[] args, DmValue usr, bool movableNew = false) {
+    // Only implicit src calls can reach here. A constructor can start a timer
+    // in its direct helper. A callback can hand off once to that exact helper
+    // on the captured receiver, keeping at most one successor in the queue.
+    private bool EnterScreenTimerHelper(Fiber fiber, Procedure proc, DmObject? src) {
+        var caller = fiber.Frames[^1];
+        if (src?.ScreenState is null || !ReferenceEquals(caller.Src, src) ||
+            !Data.Types[proc.OwningTypeId].HasScreenAncestor || proc.Name is "New" or "Del" or "<init>" ||
+            proc.Bytecode is not { Length: > 0 }) return false;
+        if (caller.MovableNew) return true;
+        if (fiber.ScreenTimer == ScreenTimerPhase.None || !ReferenceEquals(caller, fiber.Frames[0]) ||
+            !ReferenceEquals(proc, caller.Proc)) return false;
+        if (fiber.ScreenTimer == ScreenTimerPhase.HandedOff)
+            throw new CompatibilityException("A screen timer callback can re-enter its helper only once.");
+        fiber.ScreenTimer = ScreenTimerPhase.HandedOff;
+        return true;
+    }
+
+    private void PushCall(Fiber fiber, Procedure proc, DmObject? src, DmValue[] args, DmValue usr,
+        bool movableNew = false, bool implicitSrc = false) {
         if (fiber.Frames.Count >= 512) throw new CompatibilityException("Procedure call depth limit exceeded.");
-        if (fiber.ConstructingNullspaceMovable) {
+        var screenHelper = false;
+        if (fiber.BoundedMovableCalls) {
             if (proc.Bytecode is not { Length: > 0 } &&
                 !(src is { IsNullspaceMovable: true } && Data.Types[proc.OwningTypeId].Path == "/datum" &&
                   proc is { Name: "New", Attributes: 0, MaxVariableId: 0, Bytecode.Length: 0, SourceInfo.Length: 0 } &&
@@ -90,7 +122,8 @@ public sealed partial class DmRuntime {
                 Array.Resize(ref args, formals.Length);
             }
             ChargeNullspaceWork(2L + Math.Max(256, proc.MaxVariableId + 1) + args.Length);
+            screenHelper = implicitSrc && EnterScreenTimerHelper(fiber, proc, src);
         }
-        fiber.Frames.Add(new Frame(proc, src, args) { Usr = usr, MovableNew = movableNew });
+        fiber.Frames.Add(new Frame(proc, src, args) { Usr = usr, MovableNew = movableNew, CanQueueScreenTimer = screenHelper });
     }
 }

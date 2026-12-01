@@ -229,8 +229,8 @@ revision and opcode hash are checked separately by the build tooling and loader.
   to its due time. The candidate owns the queue until publication, and startup
   reserves frame-copy and queue work before enqueueing. A fault or cancellation
   discards pending callbacks with the candidate.
-  Constructor spawns with zero, negative or fractional delays, spawns from
-  initializers or helpers, nested object construction and constructor yields
+  Mob constructor spawns with zero, negative or fractional delays, spawns from
+  mob initializers or helpers, nested object construction and constructor yields
   raise compatibility errors. Located mobs, dynamic mob creation after global
   initialization, and creation through the unowned `DmRuntime.Boot()` entry
   point remain outside this subset.
@@ -264,6 +264,17 @@ revision and opcode hash are checked separately by the build tooling and loader.
   0, 1 or 2. The runtime stores these fields per instance and charges
   validation to the work allowance. Client screen placement and rendering
   require separate support.
+- A screen's `New` or its super can call a screen method directly on implicit
+  `src` and that method can queue one `spawn(delay)` per invocation. With
+  `fps = 10` and `tick_lag = 1`, the supported positive delays up to one
+  decisecond wake on the next tick. The constructor continues immediately.
+  After publication, advancing the clock to that tick runs callbacks in
+  insertion order. Each callback retains its receiver and may call its own
+  method once on that receiver to queue one successor. Frame copies and queue
+  growth consume the active work budget, including during later advances.
+  A failed or cancelled startup discards its pending callbacks. Additional
+  timer branches, object construction and suspension in the callback raise
+  compatibility errors.
 - Dispatches positional instance-method calls against the receiver\'s actual type,
   preserving receiver `src`, inherited `usr`, overrides/super calls and cooperative
   suspension. Missing/null/non-object/native calls fail explicitly. Dynamic `call()`,

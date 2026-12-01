@@ -660,6 +660,7 @@ var/istype_result
 var/mob/nullspace_probe/first_offmap_mob
 var/mob/nullspace_probe/second_offmap_mob
 var/offmap_failure
+var/offmap_probe_delay = 0
 var/list/offmap_membership_result
 
 /mob/nullspace_probe
@@ -682,8 +683,11 @@ var/list/offmap_membership_result
         if(offmap_failure == "spin")
             test_dispatch_spin()
         if(offmap_failure == "spawn")
-            spawn(1)
+            spawn(offmap_probe_delay)
                 world << "deferred constructor"
+        if(offmap_failure == "immediate spawn")
+            spawn(-1)
+                world << "immediate constructor"
         if(offmap_failure == "sleep")
             sleep(1)
         if(offmap_failure == "nested")
@@ -716,6 +720,9 @@ var/list/offmap_membership_result
 
 /proc/test_offmap_spawn()
     test_offmap_failure("spawn")
+
+/proc/test_offmap_immediate_spawn()
+    test_offmap_failure("immediate spawn")
 
 /proc/test_offmap_sleep()
     test_offmap_failure("sleep")
@@ -755,3 +762,49 @@ var/list/offmap_initializer_observation
 /mob/nullspace_probe/proc/observe_offmap_initializer()
     offmap_initializer_observation = list(src, opacity, (src in world), (src in world.contents), loc, x, y, z, marker)
     marker = list(0)
+
+var/mob/offmap_deferred/child/deferred_mob
+var/list/deferred_capture
+
+/mob/offmap_deferred
+    var/list/shared_values = list("initial")
+    New(location)
+        ..()
+        if(offmap_failure == "helper")
+            queue_outside_new()
+        var/local_value = "local at spawn"
+        var/list/alias = shared_values
+        location = "argument at spawn"
+        . = "result at spawn"
+        spawn(10)
+            if(!client)
+                deferred_capture = list(src, client, usr, location, local_value, alias, alias[1], ., world.time)
+                world << "callback"
+        local_value = "local after spawn"
+        location = "argument after spawn"
+        . = "result after spawn"
+        alias[1] = "shared edit"
+        alias = null
+        world << "parent returned"
+
+/mob/offmap_deferred/child
+    New(location)
+        world << "child entered"
+        ..()
+        world << "child returned"
+
+/proc/test_offmap_deferred_startup()
+    deferred_mob = new /mob/offmap_deferred/child(null)
+    world << "caller returned"
+
+/proc/test_offmap_deferred_fault()
+    test_offmap_deferred_startup()
+    test_world_tick_usage()
+
+/mob/offmap_deferred/proc/queue_outside_new()
+    spawn(10)
+        world << "helper callback"
+
+/proc/test_offmap_deferred_helper()
+    offmap_failure = "helper"
+    test_offmap_deferred_startup()

@@ -214,7 +214,16 @@ revision and opcode hash are checked separately by the build tooling and loader.
   Prototype construction, callback frames, registry growth and field access
   consume the existing work allowance. A failed or cancelled session discards
   the entire candidate world, including references stored in DM globals.
-  Nested object construction, spawning and yielding during these callbacks
+  A `spawn` directly in the mob's `New` or an inherited `New` can queue a
+  callback for a positive delay measured in whole deciseconds at the default
+  ten ticks per second. The delay must fit in a signed 32-bit tick count. The parent continues immediately. The scheduled frame keeps the same
+  `src`, `usr` and result, copies argument and local bindings, and shares the
+  objects and lists they reference. It runs once the published runtime advances
+  to its due time. The candidate owns the queue until publication, and startup
+  reserves frame-copy and queue work before enqueueing. A fault or cancellation
+  discards pending callbacks with the candidate.
+  Constructor spawns with zero, negative or fractional delays, spawns from
+  initializers or helpers, nested object construction and constructor yields
   raise compatibility errors. Located mobs, dynamic mob creation after global
   initialization, and creation through the unowned `DmRuntime.Boot()` entry
   point remain outside this subset.

@@ -1178,7 +1178,8 @@ public sealed partial class DmRuntime {
                         continue;
                     }
                     if (next is not null)
-                        PushCall(fiber, next, construction.Instance, construction.Stage == 1 ? [] : frame.Arguments, frame.Usr);
+                        PushCall(fiber, next, construction.Instance, construction.Stage == 1 ? [] : frame.Arguments,
+                            frame.Usr, mobNew: fiber.ConstructingMob && construction.Stage == 2);
                     continue;
                 }
                 if (offset == frame.Reader.Length) { Return(fiber, frame.Result); continue; }
@@ -1252,7 +1253,7 @@ public sealed partial class DmRuntime {
                         } else {
                             if (!fiber.ConstructingMob && proc.Bytecode is not { Length: > 0 } && !CanExecuteEmpty(proc, src))
                                 throw new CompatibilityException($"Native proc '{proc.Name}' is not implemented.");
-                            PushCall(fiber, proc, src, args, frame.Usr);
+                            PushCall(fiber, proc, src, args, frame.Usr, mobNew: frame.MobNew && reference.Kind == 6);
                         }
                         break;
                     }
@@ -1321,9 +1322,9 @@ public sealed partial class DmRuntime {
                         break;
                     }
                     case DreamProcOpcode.Spawn: {
-                        if (fiber.ConstructingMob) throw new CompatibilityException("Spawning during null-location mob construction is not implemented.");
                         var jump = frame.Reader.Int(); var delay = frame.Pop().Number;
                         if (!float.IsFinite(delay)) throw new CompatibilityException("Non-finite spawn delay.");
+                        if (fiber.ConstructingMob) ReserveMobSpawn(frame, delay, jump);
                         var spawned = new Fiber(frame.Clone());
                         frame.Reader.Position = jump;
                         if (delay < 0) {
@@ -2156,6 +2157,9 @@ public sealed partial class DmRuntime {
         }
     }
     private sealed class Frame {
+        // Set on the owned mob's New frame and its super calls. Spawned copies
+        // and ordinary helper calls do not inherit constructor privileges.
+        public bool MobNew;
         public Construction? Construction;
         public Procedure Proc { get; }
         public ByteReader Reader { get; }
@@ -2173,6 +2177,12 @@ public sealed partial class DmRuntime {
         public DmValue Pop() { if (Stack.Count == 0) throw new CompatibilityException("DM evaluation stack underflow."); var result = Stack[^1]; Stack.RemoveAt(Stack.Count - 1); return result; }
         public DmValue[] PopMany(int count) { if (count < 0 || count > Stack.Count) throw new CompatibilityException("Invalid DM stack argument count."); var result = Stack.GetRange(Stack.Count - count, count).ToArray(); Stack.RemoveRange(Stack.Count - count, count); return result; }
         // Pinned spawn copies locals/arguments but starts with empty enumerator slots.
-        public Frame Clone() { var frame = new Frame(Proc, Src, Arguments) { Usr = Usr, Result = Result, Locals = [.. Locals] }; frame.Reader.Position = Reader.Position; frame.Stack.AddRange(Stack); return frame; }
+        public Frame Clone() {
+            var frame = new Frame(Proc, Src, Arguments) { Usr = Usr, Result = Result };
+            Locals.CopyTo(frame.Locals, 0);
+            frame.Reader.Position = Reader.Position;
+            frame.Stack.AddRange(Stack);
+            return frame;
+        }
     }
 }

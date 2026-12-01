@@ -1227,3 +1227,67 @@ var/increment_last
 
 /proc/test_increment_index(list/subject)
     increment_result = ++subject[1]
+
+var/proc_value_result = "untouched"
+var/proc_value_saved
+var/proc_value_calls = 0
+
+/proc/proc_value_cmp(a, b)
+    proc_value_calls += 1
+    return a - b
+
+/proc/proc_value_other(a, b)
+    proc_value_calls += 1
+    return b - a
+
+/datum/storage_only/proc/proc_value_cmp(a, b)
+    return b - a
+
+/proc/proc_value_echo(value)
+    return value
+
+/proc/test_proc_value_push()
+    proc_value_saved = /proc/proc_value_cmp
+
+/proc/test_proc_value_storage(datum/storage_only/subject)
+    var/comparator = /proc/proc_value_cmp
+    var/list/box = list(proc_value_echo(comparator))
+    subject.nullable = box[1]
+    proc_value_saved = subject.nullable
+
+/proc/test_proc_value_compare(value)
+    var/same = /proc/proc_value_cmp
+    var/other = /proc/proc_value_other
+    proc_value_result = list(value == same, value == other, value == "/proc/proc_value_cmp", value == null, !!value)
+
+/proc/test_proc_value_keys()
+    var/list/keys = list()
+    keys[/proc/proc_value_cmp] = "global"
+    keys["/proc/proc_value_cmp"] = "text"
+    keys[/proc/proc_value_other] = "other"
+    proc_value_result = list(keys.len, keys[proc_value_saved], keys["/proc/proc_value_cmp"], keys[/proc/proc_value_other])
+
+/proc/test_proc_value_foreach()
+    var/list/seen = list(null, null, null)
+    var/list/items = list(proc_value_saved, "between", proc_value_saved)
+    var/slot
+    for(var/item in items)
+        seen[++slot] = item
+    proc_value_result = seen
+
+/proc/test_proc_value_member()
+    proc_value_result = /datum/storage_only/proc/proc_value_cmp
+
+/proc/test_proc_value_format()
+    proc_value_result = "[proc_value_saved]"
+
+/proc/test_proc_value_call()
+    proc_value_result = call(proc_value_saved)(3, 1)
+
+/proc/proc_value_short_sort(list/items, comparator=/proc/proc_value_other)
+    if(items && items.len >= 2)
+        call(comparator)(items[1], items[2])
+    return items
+
+/proc/test_proc_value_sort(list/items)
+    proc_value_result = proc_value_short_sort(items, /proc/proc_value_cmp)

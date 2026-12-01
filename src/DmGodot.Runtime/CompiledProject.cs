@@ -40,6 +40,7 @@ public sealed class CompiledProject {
         ValidateStructure();
         if (data.Types.Length == 0 || data.Types.Select(t => t.Path).Distinct().Count() != data.Types.Length)
             throw new CompatibilityException("Compiler artifact has no types or duplicate type paths.");
+        BindGlobalProcReferences();
         for (var i = 0; i < data.Types.Length; i++) {
             var seen = new HashSet<int>();
             for (int? current = i; current is not null; current = data.Types[current.Value].Parent) {
@@ -56,8 +57,11 @@ public sealed class CompiledProject {
             var type = data.Types[i];
             if (type.Path == "/matrix") MatrixTypeId = i;
             if (type.Path == "/obj/screen" && HasScreenParents(type.Parent)) NullspaceScreenTypeId = i;
-            foreach (var id in (type.Procs ?? []).SelectMany(p => p).Concat(type.InitProc is int init ? [init] : []))
+            foreach (var id in (type.Procs ?? []).SelectMany(p => p).Concat(type.InitProc is int init ? [init] : [])) {
                 CheckProc(id);
+                // A method or initializer cannot also denote a global proc.
+                data.Procs[id].GlobalReference = null;
+            }
             if (type.Path == "/list" && type.Parent == 0 && data.Types[0] is { Path: "/", Parent: null }) {
                 // A differently shaped or overridden declaration cannot use the built-in handler.
                 var matches = (type.Procs ?? []).Where(chain => chain.Any(id => data.Procs[id].Name == "Remove")).Take(2).ToArray();
@@ -228,6 +232,30 @@ public sealed class CompiledProject {
         } catch (JsonException ex) { throw new CompatibilityException($"Invalid OpenDream compiler JSON: {ex.Message}", ex); }
     }
 
+    private void BindGlobalProcReferences() {
+        if (Data.Types[0] is not { Path: "/", Parent: null }) return;
+        var byName = new Dictionary<string, Procedure>(StringComparer.Ordinal);
+        foreach (var id in Data.GlobalProcs ?? []) {
+            CheckProc(id);
+            var proc = Data.Procs[id];
+            var name = proc.Name;
+            if (name.Length > 128 || !(char.IsAsciiLetter(name[0]) || name[0] == '_') ||
+                name.Any(ch => !(char.IsAsciiLetterOrDigit(ch) || ch == '_'))) continue;
+            if (!byName.TryAdd(name, proc)) {
+                byName[name].GlobalReference = null;
+                continue;
+            }
+            if (proc is { OwningTypeId: 0, IsVerb: false, Bytecode.Length: > 0, SourceInfo.Length: > 0 })
+                proc.GlobalReference = new DmGlobalProcReference("/proc/" + name);
+        }
+    }
+
+    internal DmGlobalProcReference GlobalProcReference(int id) {
+        CheckProc(id);
+        return Data.Procs[id].GlobalReference
+            ?? throw new CompatibilityException("PushProc requires an unambiguous executable global DM procedure.");
+    }
+
     private void CheckProc(int id) {
         if (id < 0 || id >= Data.Procs.Length) throw new CompatibilityException($"Invalid procedure index {id}.");
     }
@@ -362,6 +390,7 @@ internal sealed class TypeDefinition {
     public Dictionary<string, JsonElement>? Variables { get; init; }
 }
 internal sealed class Procedure {
+    internal DmGlobalProcReference? GlobalReference;
     public required string Name { get; init; }
     public int OwningTypeId { get; init; }
     public int Attributes { get; init; }

@@ -1188,6 +1188,7 @@ public sealed partial class DmRuntime {
                     case DreamProcOpcode.PushFloat: frame.Push(frame.Reader.Float()); break;
                     case DreamProcOpcode.PushString: frame.Push(Project.String(frame.Reader.Int())); break;
                     case DreamProcOpcode.PushType: { var id = frame.Reader.Int(); frame.Push(new(new DmTypeReference(id, Data.Types[id].Path))); break; }
+                    case DreamProcOpcode.PushProc: frame.Push(new(Project.GlobalProcReference(frame.Reader.Int()))); break;
                     case DreamProcOpcode.PushResource: frame.Push(new(new DmResource(Project.String(frame.Reader.Int())))); break;
                     case DreamProcOpcode.PushReferenceValue: frame.Push(Get(frame, frame.Reader.Reference())); break;
                     case DreamProcOpcode.Pop: frame.Pop(); break;
@@ -1584,7 +1585,7 @@ public sealed partial class DmRuntime {
         Work(count);
         if (list is not null) {
             foreach (var value in list.Values) {
-                if (value.Value is not (null or float or string or DmTypeReference or DmResource or DmObject or DmList or DmAssocList))
+                if (value.Value is not (null or float or string or DmTypeReference or DmResource or DmGlobalProcReference or DmObject or DmList or DmAssocList))
                     throw new CompatibilityException("List enumeration value representation is not implemented.");
             }
         }

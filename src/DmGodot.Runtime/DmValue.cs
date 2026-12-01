@@ -11,7 +11,7 @@ public readonly record struct DmValue(object? Value) {
     public float Number => Value switch { null => 0, float n => n, _ => throw new CompatibilityException($"Expected a DM number, got {Value?.GetType().Name}.") };
     public override string ToString() => Value switch {
         null => "", float n => n.ToString("G9", CultureInfo.InvariantCulture), string s => s,
-        DmTypeReference t => t.Path, DmResource r => r.Path,
+        DmTypeReference t => t.Path, DmResource r => r.Path, DmGlobalProcReference proc => proc.Path,
         DmObject { IconSource: not null } => throw new CompatibilityException("Icon stringification is not implemented."),
         DmObject { IsNullspaceMovable: true } => throw new CompatibilityException("Null-location movable stringification is not implemented."),
         DmObject { IsNativeMatrix: true } => throw new CompatibilityException("Matrix stringification is not implemented."),
@@ -26,6 +26,10 @@ public readonly record struct DmValue(object? Value) {
 }
 public sealed record DmTypeReference(int Id, string Path);
 public sealed record DmResource(string Path);
+// One token per eligible declaration in a compiled project. Equality and hashing use identity.
+internal sealed class DmGlobalProcReference(string path) {
+    internal string Path { get; } = path;
+}
 internal sealed record TypeDefaults(IReadOnlyDictionary<string, DmValue> Variables,
     DmValue Type, DmValue ParentType, string? ExecutableInitializerType);
 

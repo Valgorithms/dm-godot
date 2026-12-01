@@ -62,6 +62,7 @@ public sealed partial class DmRuntime {
     private long _sequence;
     private bool _booted;
     private Fiber? _parkedGlobalInitializer;
+    private bool _advancingOwnedGlobals;
     private CancellationToken _startupCancellation;
     private int _budget;
     internal DmGlobalWork? LastGlobalWork { get; private set; }
@@ -138,7 +139,7 @@ public sealed partial class DmRuntime {
     }
 
     internal bool AdvanceGlobalInitialization(long maxDispatches,
-        DmGlobalInitializationProfile profile = DmGlobalInitializationProfile.Standard) {
+        DmGlobalInitializationProfile profile = DmGlobalInitializationProfile.Standard, bool owned = false) {
         _startupCancellation.ThrowIfCancellationRequested();
         var fiber = _parkedGlobalInitializer;
         _parkedGlobalInitializer = null;
@@ -150,6 +151,7 @@ public sealed partial class DmRuntime {
             _splitTextOutputBytesRemaining = SplitTextOutputByteLimit;
         }
         var startingWork = Math.Max(0, _budget);
+        _advancingOwnedGlobals = owned;
         try {
             if (fiber is null && Data.GlobalInitProc is { } init) fiber = new Fiber(new Frame(init, null, []));
             if (fiber is not null) {
@@ -162,6 +164,7 @@ public sealed partial class DmRuntime {
             _startupCancellation.ThrowIfCancellationRequested();
             return true;
         } finally {
+            _advancingOwnedGlobals = false;
             // The dispatch guard decrements before rejecting an exhausted budget.
             var remaining = Math.Clamp(_budget, 0, startingWork);
             LastGlobalWork = new DmGlobalWork(startingWork - remaining, remaining);
@@ -329,14 +332,14 @@ public sealed partial class DmRuntime {
     }
     // Call in parent-first order. Bound the dictionary copies, key hashing and
     // value conversion before building a previously unseen native prototype.
-    private TypeDefaults GetNativeDefaults(int typeId, TypeDefaults? parent, Action<long> work) {
+    private TypeDefaults GetNativeDefaults(int typeId, TypeDefaults? parent, Action<long> work, bool initializeLater = false) {
         if (_typeDefaults.TryGetValue(typeId, out var cached)) return cached;
         if (parent is not null)
             foreach (var name in parent.Variables.Keys) work(1L + name.Length);
         if (Data.Types[typeId].Variables is { } fields)
             foreach (var (name, raw) in fields)
                 work(1L + name.Length + System.Runtime.InteropServices.JsonMarshal.GetRawUtf8Value(raw).Length);
-        return GetTypeDefaults(typeId, initializeLater: false);
+        return GetTypeDefaults(typeId, initializeLater);
     }
 
     private DmValue ConvertValue(JsonElement value) => value.ValueKind switch {
@@ -365,27 +368,49 @@ public sealed partial class DmRuntime {
         if (kind == 5) return new(float.NegativeInfinity);
         throw new CompatibilityException($"Compiler value kind {kind} is not implemented.");
     }
-    private Procedure? ResolveProc(int typeId, string name) {
-        for (int? current = typeId; current is not null; current = Data.Types[current.Value].Parent)
-            foreach (var chain in Data.Types[current.Value].Procs ?? [])
-                for (var i = chain.Length - 1; i >= 0; i--)
-                    if (Data.Procs[chain[i]].Name == name) return Data.Procs[chain[i]];
+    private Procedure? ResolveProc(int typeId, string name, bool meter = false) {
+        for (int? current = typeId; current is not null; current = Data.Types[current.Value].Parent) {
+            if (meter) MobWork(1);
+            foreach (var chain in Data.Types[current.Value].Procs ?? []) {
+                if (meter) MobWork(1);
+                for (var i = chain.Length - 1; i >= 0; i--) {
+                    var proc = Data.Procs[chain[i]];
+                    if (meter) MobWork(1L + Math.Min(name.Length, proc.Name.Length));
+                    if (proc.Name != name) continue;
+                    if (meter && proc.OwningTypeId != current.Value)
+                        throw new CompatibilityException("Inconsistent procedure owner during null-location mob construction.");
+                    return proc;
+                }
+            }
+        }
         return null;
     }
-    private Procedure? ResolveInitializer(int typeId) {
-        for (int? current = typeId; current is not null; current = Data.Types[current.Value].Parent)
-            if (Data.Types[current.Value].InitProc is int init) return Data.Procs[init];
+    private Procedure? ResolveInitializer(int typeId, bool meter = false) {
+        for (int? current = typeId; current is not null; current = Data.Types[current.Value].Parent) {
+            if (meter) MobWork(1);
+            if (Data.Types[current.Value].InitProc is not int init) continue;
+            var proc = Data.Procs[init];
+            if (meter && (proc.OwningTypeId != current.Value || proc.Name != "<init>" || proc.Bytecode is not { Length: > 0 }))
+                throw new CompatibilityException("Unrecognized null-location mob type initializer.");
+            return proc;
+        }
         return null;
     }
-    private Procedure? SuperProc(Procedure proc) {
+    private Procedure? SuperProc(Procedure proc, bool meter = false) {
         var owningType = Data.Types[proc.OwningTypeId];
         if (owningType.InitProc is int init && ReferenceEquals(Data.Procs[init], proc))
-            return owningType.Parent is int ancestor ? ResolveInitializer(ancestor) : null;
+            return owningType.Parent is int ancestor ? ResolveInitializer(ancestor, meter) : null;
         foreach (var chain in owningType.Procs ?? []) {
+            if (meter) MobWork(1L + chain.Length);
             var index = Array.FindIndex(chain, id => ReferenceEquals(Data.Procs[id], proc));
-            if (index > 0) return Data.Procs[chain[index - 1]];
+            if (index > 0) {
+                var parent = Data.Procs[chain[index - 1]];
+                if (meter && (parent.OwningTypeId != proc.OwningTypeId || parent.Name != proc.Name))
+                    throw new CompatibilityException("Inconsistent super procedure during null-location mob construction.");
+                return parent;
+            }
         }
-        return owningType.Parent is int parent ? ResolveProc(parent, proc.Name) : null;
+        return owningType.Parent is int parentId ? ResolveProc(parentId, proc.Name, meter) : null;
     }
 
     private void LoadMaps() {
@@ -856,7 +881,7 @@ public sealed partial class DmRuntime {
         if (_mapIcons is null) return value.ToString();
         // Datum output follows its name. Apply the same resource rule at the end
         // of the chain and bound cycles without recursively calling ToString().
-        while (value.Value is DmObject { IsNativeMatrix: false, IconSource: null } obj &&
+        while (value.Value is DmObject { IsNativeMatrix: false, IconSource: null, NullspaceSlot: 0 } obj &&
             obj.TryGetVariable("name", out var name) && !name.IsNull) {
             ChargeMapIconWork(1);
             value = name;
@@ -1084,8 +1109,18 @@ public sealed partial class DmRuntime {
         return proc.Name is "New" or "Del" ||
             (Data.Types[proc.OwningTypeId].Path != "/datum" && IsOrdinaryDatumType(proc.OwningTypeId));
     }
-    private void BeginConstruction(Fiber fiber, Frame caller, int typeId, byte mode, int count) {
+    private void BeginConstruction(Fiber fiber, Frame caller, int typeId, byte mode, int count, DmTypeReference? dynamicType = null) {
         if (typeId < 0 || typeId >= Data.Types.Length) throw new CompatibilityException("Invalid construction type ID.");
+        if (fiber.ConstructingMob)
+            throw new CompatibilityException("Nested object construction during null-location mob construction is not implemented.");
+        if (Data.Types[typeId].IsMobSubtype) {
+            if (!_advancingOwnedGlobals)
+                throw new CompatibilityException($"Construction of native/atom type {Data.Types[typeId].Path} is not implemented outside owned global initialization.");
+            if (dynamicType is not null && !HasTypeIdentity(typeId, dynamicType.Path, "null-location mob construction"))
+                throw new CompatibilityException("Invalid null-location mob type identity.");
+            BeginNullspaceMob(fiber, caller, typeId, mode, count);
+            return;
+        }
         if (Data.Types[typeId].Path == "/icon") {
             caller.Push(new DmValue(CreateResourceIcon(caller, typeId, mode, count)));
             return;
@@ -1137,10 +1172,13 @@ public sealed partial class DmRuntime {
                         1 => construction.Constructor,
                         _ => null
                     };
-                    if (construction.Stage > 2) { Return(fiber, new(construction.Instance)); continue; }
+                    if (construction.Stage > 2) {
+                        if (fiber.ConstructingMob) fiber.ConstructingMob = false;
+                        Return(fiber, new(construction.Instance));
+                        continue;
+                    }
                     if (next is not null)
-                        PushFrame(fiber, new Frame(next, construction.Instance,
-                            construction.Stage == 1 ? [] : frame.Arguments) { Usr = frame.Usr });
+                        PushCall(fiber, next, construction.Instance, construction.Stage == 1 ? [] : frame.Arguments, frame.Usr);
                     continue;
                 }
                 if (offset == frame.Reader.Length) { Return(fiber, frame.Result); continue; }
@@ -1185,13 +1223,13 @@ public sealed partial class DmRuntime {
                             frame.Push(MatchesAtomPredicate(global.Name, frame.Pop()) ? 1 : 0);
                             break;
                         }
-                        var args = Arguments(frame);
+                        var args = Arguments(frame, fiber.ConstructingMob);
                         Procedure? proc; DmObject? src = frame.Src;
                         switch (reference.Kind) {
                             case 2: proc = frame.Proc; break;
-                            case 6: proc = SuperProc(frame.Proc); break;
+                            case 6: proc = SuperProc(frame.Proc, fiber.ConstructingMob); break;
                             case 11: proc = Data.Procs[reference.Value]; src = null; break;
-                            case 14: proc = src is not null ? ResolveProc(src.TypeId, Project.String(reference.Value)) : null; break;
+                            case 14: proc = src is not null ? ResolveProc(src.TypeId, Project.String(reference.Value), fiber.ConstructingMob) : null; break;
                             default: throw new CompatibilityException($"Call reference kind {reference.Kind} is not implemented.");
                         }
                         if (proc is null) {
@@ -1212,23 +1250,22 @@ public sealed partial class DmRuntime {
                         } else if (proc.OwningTypeId == 0 && proc.Name == "splittext" && proc.Bytecode is not { Length: > 0 }) {
                             frame.Push(new DmValue(SplitText(args)));
                         } else {
-                            if (proc.Bytecode is not { Length: > 0 } && !CanExecuteEmpty(proc, src))
+                            if (!fiber.ConstructingMob && proc.Bytecode is not { Length: > 0 } && !CanExecuteEmpty(proc, src))
                                 throw new CompatibilityException($"Native proc '{proc.Name}' is not implemented.");
-                            if (fiber.Frames.Count >= 512) throw new CompatibilityException("Procedure call depth limit exceeded.");
-                            fiber.Frames.Add(new Frame(proc, src, args) { Usr = frame.Usr });
+                            PushCall(fiber, proc, src, args, frame.Usr);
                         }
                         break;
                     }
                     case DreamProcOpcode.DereferenceCall: {
                         var name = Project.String(frame.Reader.Int());
-                        var args = Arguments(frame);
+                        var args = Arguments(frame, fiber.ConstructingMob);
                         if (frame.Pop().Value is not DmObject instance)
                             throw new CompatibilityException($"Cannot call method '{name}' on a null or non-object receiver.");
-                        var proc = ResolveProc(instance.TypeId, name)
+                        var proc = ResolveProc(instance.TypeId, name, fiber.ConstructingMob)
                             ?? throw new CompatibilityException($"Type {instance.TypePath} has no procedure '{name}'.");
-                        if (proc.Bytecode is not { Length: > 0 } && !CanExecuteEmpty(proc, instance))
+                        if (!fiber.ConstructingMob && proc.Bytecode is not { Length: > 0 } && !CanExecuteEmpty(proc, instance))
                             throw new CompatibilityException($"Native proc '{proc.Name}' is not implemented.");
-                        PushFrame(fiber, new Frame(proc, instance, args) { Usr = frame.Usr });
+                        PushCall(fiber, proc, instance, args, frame.Usr);
                         break;
                     }
 
@@ -1258,6 +1295,12 @@ public sealed partial class DmRuntime {
                     case DreamProcOpcode.DestroyEnumerator:
                         frame.Enumerators[ReadEnumeratorId(frame)] = null;
                         break;
+                    case DreamProcOpcode.IsInList: {
+                        if (!ReferenceEquals(frame.Pop().Value, World))
+                            throw new CompatibilityException("Membership in collections other than world and world.contents is not implemented.");
+                        frame.Push(IsNullspaceWorldMember(frame.Pop()) ? 1 : 0);
+                        break;
+                    }
                     case DreamProcOpcode.LocateCoord: {
                         var z = frame.Pop(); var y = frame.Pop(); var x = frame.Pop();
                         frame.Push(LocateCoordinates(x, y, z));
@@ -1274,10 +1317,11 @@ public sealed partial class DmRuntime {
                         if (!overrides.IsNull) throw new CompatibilityException("Construction variable overrides are not implemented.");
                         if (type.Value is not DmTypeReference reference)
                             throw new CompatibilityException("Dynamic construction requires a type reference.");
-                        BeginConstruction(fiber, frame, reference.Id, mode, count);
+                        BeginConstruction(fiber, frame, reference.Id, mode, count, reference);
                         break;
                     }
                     case DreamProcOpcode.Spawn: {
+                        if (fiber.ConstructingMob) throw new CompatibilityException("Spawning during null-location mob construction is not implemented.");
                         var jump = frame.Reader.Int(); var delay = frame.Pop().Number;
                         if (!float.IsFinite(delay)) throw new CompatibilityException("Non-finite spawn delay.");
                         var spawned = new Fiber(frame.Clone());
@@ -1411,8 +1455,8 @@ public sealed partial class DmRuntime {
                         var key = frame.Pop(); var owner = frame.Pop();
                         frame.Push(InitialValue(owner, key)); break;
                     }
-                    case DreamProcOpcode.DereferenceField: { var name = Project.String(frame.Reader.Int()); frame.Push(Field(frame.Pop(), name)); break; }
-                    case DreamProcOpcode.PushRefAndDereferenceField: { var value = Get(frame, frame.Reader.Reference()); frame.Push(Field(value, Project.String(frame.Reader.Int()))); break; }
+                    case DreamProcOpcode.DereferenceField: { var name = Project.String(frame.Reader.Int()); frame.Push(ReadFieldOperand(frame, frame.Pop(), name)); break; }
+                    case DreamProcOpcode.PushRefAndDereferenceField: { var value = Get(frame, frame.Reader.Reference()); frame.Push(ReadFieldOperand(frame, value, Project.String(frame.Reader.Int()))); break; }
                     case DreamProcOpcode.IsNull: frame.Push(frame.Pop().IsNull ? 1 : 0); break;
                     case DreamProcOpcode.Length: { var value = frame.Pop().Value; frame.Push(value switch { string text => text.Length, DmList list => list.Values.Count, DmAssocList list => list.Count, null => 0, _ => throw new CompatibilityException("length() on this value is not implemented.") }); break; }
                     case DreamProcOpcode.PushNRefs: case DreamProcOpcode.PushNFloats: case DreamProcOpcode.PushNStrings: {
@@ -1841,8 +1885,9 @@ public sealed partial class DmRuntime {
             throw new CompatibilityException("Map atom stringification is not implemented.");
         _logs.Add(new(Time, FormatValue(value)));
     }
-    private DmValue[] Arguments(Frame frame) {
+    private DmValue[] Arguments(Frame frame, bool meter = false) {
         var kind = frame.Reader.Byte(); var count = frame.Reader.Int();
+        if (meter && count >= 0) MobWork(kind == 4 ? frame.Arguments.Length : 2L * count);
         return Arguments(frame, kind, count);
     }
     private static DmValue[] Arguments(Frame frame, byte kind, int count) {
@@ -1932,6 +1977,15 @@ public sealed partial class DmRuntime {
         return DmValue.Null;
     }
 
+    private DmValue ReadFieldOperand(Frame frame, DmValue owner, string name) {
+        // Only this immediately consumed RHS can use world as its membership container.
+        // A general world.contents read would require a native list view.
+        if (ReferenceEquals(owner.Value, World) && name == "contents" &&
+            frame.Reader.Position < frame.Reader.Length && frame.Proc.Bytecode![frame.Reader.Position] == (byte)DreamProcOpcode.IsInList)
+            return owner;
+        return Field(owner, name);
+    }
+
     private DmValue Field(DmValue owner, string name) {
         if (owner.Value is DmList list && name == "len") return list.Values.Count;
         if (owner.Value is DmAssocList associative) {
@@ -1939,6 +1993,7 @@ public sealed partial class DmRuntime {
             throw new CompatibilityException($"alist.{name} is not implemented.");
         }
         if (owner.Value is not DmObject obj) throw new CompatibilityException($"Cannot read field '{name}' on this value.");
+        if (obj.NullspaceSlot != 0) return ReadNullspaceField(obj, name);
         if (obj.IconSource is not null) CheckIconField(name);
         if (name == "transform" && HasNativeTransform(obj)) return new DmValue(ReadTransform(obj));
         if (ReferenceEquals(obj, World)) {
@@ -2035,6 +2090,10 @@ public sealed partial class DmRuntime {
     }
     private void SetField(DmValue owner, string name, DmValue value) {
         if (owner.Value is DmAssocList) throw new CompatibilityException($"Mutation of alist.{name} is not implemented.");
+        if (owner.Value is DmObject { NullspaceSlot: > 0 } mob) {
+            WriteNullspaceField(mob, name, value);
+            return;
+        }
         if (owner.Value is not DmObject obj || !obj.HasVariable(name)) throw new CompatibilityException($"Cannot assign field '{name}'.");
         if (obj.IconSource is not null) CheckIconField(name);
         if (name == "transform" && HasNativeTransform(obj)) { WriteTransform(obj, value); return; }
@@ -2058,6 +2117,7 @@ public sealed partial class DmRuntime {
     }
     // set waitfor=0 only detaches once execution actually yields, preserving synchronous work before sleep.
     private bool Suspend(Fiber fiber, double delay) {
+        if (fiber.ConstructingMob) throw new CompatibilityException("Yielding during null-location mob construction is not implemented.");
         var split = fiber.Frames.FindLastIndex(f => f.Construction is null && (f.Proc.Attributes & 32) != 0);
         if (split > 0) {
             var continuation = new Fiber(); continuation.Frames.AddRange(fiber.Frames.Skip(split));
@@ -2073,6 +2133,7 @@ public sealed partial class DmRuntime {
     private CompatibilityException Fault(Frame frame, int offset, string detail, Exception? inner = null) => new($"{detail} at {Project.Location(frame.Proc, offset)}", inner);
 
     private sealed class Fiber {
+        public bool ConstructingMob;
         public Fiber? ImmediateChild;
         public int ImmediateSpawnOffset;
         public List<Frame> Frames { get; } = [];

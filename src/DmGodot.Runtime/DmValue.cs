@@ -13,6 +13,7 @@ public readonly record struct DmValue(object? Value) {
         null => "", float n => n.ToString("G9", CultureInfo.InvariantCulture), string s => s,
         DmTypeReference t => t.Path, DmResource r => r.Path,
         DmObject { IconSource: not null } => throw new CompatibilityException("Icon stringification is not implemented."),
+        DmObject { NullspaceSlot: > 0 } => throw new CompatibilityException("Null-location mob stringification is not implemented."),
         DmObject { IsNativeMatrix: true } => throw new CompatibilityException("Matrix stringification is not implemented."),
         DmObject o => o.TryGetVariable("name", out var n) && !n.IsNull ? n.ToString() : o.TypePath,
         DmList => throw new CompatibilityException("List stringification is not implemented."),
@@ -29,6 +30,7 @@ internal sealed record TypeDefaults(IReadOnlyDictionary<string, DmValue> Variabl
     DmValue Type, DmValue ParentType, string? ExecutableInitializerType);
 
 public sealed class DmObject {
+    internal int NullspaceSlot { get; set; }
     internal DmIconSource? IconSource { get; private init; }
     internal bool IsNativeMatrix { get; private init; }
     public int TypeId { get; }

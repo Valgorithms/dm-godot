@@ -79,7 +79,7 @@ public sealed class DmStartupSession : IDisposable {
             _cancellation.ThrowIfCancellationRequested();
             if (runtime is null) throw new InvalidOperationException("The startup session has closed.");
             if (globalsOnly || !_initializedGlobals) {
-                if (!_initializedGlobals) _initializedGlobals = runtime.AdvanceGlobalInitialization(maxDispatches, _globalProfile);
+                if (!_initializedGlobals) _initializedGlobals = runtime.AdvanceGlobalInitialization(maxDispatches, _globalProfile, owned: true);
                 Interlocked.Exchange(ref _candidate, runtime);
                 // If cancellation ran while the runtime was local, undo this park.
                 _cancellation.ThrowIfCancellationRequested();

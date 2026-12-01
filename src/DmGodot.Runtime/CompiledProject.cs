@@ -26,6 +26,8 @@ public sealed class CompiledProject {
 
     internal bool HasNativeListRemove { get; }
     internal int NativeMatrixProcId { get; } = -1;
+    internal int NativeRandProcId { get; } = -1;
+    internal int NativeRandSeedProcId { get; } = -1;
     public string SourcePath { get; }
 
     private CompiledProject(CompiledData data, string path) {
@@ -58,7 +60,7 @@ public sealed class CompiledProject {
                     && data.Procs[method].OwningTypeId == i;
             }
         }
-        Dictionary<string, int> predicateIds = new(StringComparer.Ordinal);
+        Dictionary<string, int> nativeIds = new(StringComparer.Ordinal);
         var sawMatrix = false;
         foreach (var id in data.GlobalProcs ?? []) {
             CheckProc(id);
@@ -66,12 +68,21 @@ public sealed class CompiledProject {
             if (IsAtomPredicateName(proc.Name)) {
                 // A duplicate declaration invalidates the binding, even if one slot
                 // has the native signature. Executable replacements still run as DM.
-                if (!predicateIds.TryAdd(proc.Name, id))
-                    _nativeAtomPredicates.Remove(predicateIds[proc.Name]);
+                if (!nativeIds.TryAdd(proc.Name, id))
+                    _nativeAtomPredicates.Remove(nativeIds[proc.Name]);
                 else if (data.Types[0].Path == "/" && proc.OwningTypeId == 0 &&
                          proc.Bytecode is { Length: 0 } && proc.SourceInfo is { Length: 0 } &&
                          proc.Attributes == 0 && proc.MaxVariableId == 0 && proc.Arguments is [{ Name: "Loc1" }])
                     _nativeAtomPredicates.Add(id);
+            }
+            if (proc.Name is "rand" or "rand_seed") {
+                var native = nativeIds.TryAdd(proc.Name, id) && data.Types[0] is { Path: "/", Parent: null } &&
+                    proc is { OwningTypeId: 0, Bytecode.Length: 0, SourceInfo.Length: 0, Attributes: 0,
+                        MaxVariableId: 0, MaxStackSize: 0, IsVerb: false };
+                if (proc.Name == "rand")
+                    NativeRandProcId = native && proc.Arguments is [{ Name: "L", Type: 0 }, { Name: "H", Type: 0 }] ? id : -1;
+                else
+                    NativeRandSeedProcId = native && proc.Arguments is [{ Name: "Seed", Type: 0 }] ? id : -1;
             }
             if (proc.Name != "matrix") continue;
             // An executable, ambiguous or differently shaped declaration is not the pinned native.
@@ -337,11 +348,16 @@ internal sealed class Procedure {
     public int OwningTypeId { get; init; }
     public int Attributes { get; init; }
     public int MaxVariableId { get; init; }
+    public int MaxStackSize { get; init; }
+    public bool IsVerb { get; init; }
     public Argument[]? Arguments { get; init; }
     public SourceInfo[]? SourceInfo { get; init; }
     public byte[]? Bytecode { get; init; }
 }
-internal sealed class Argument { public required string Name { get; init; } }
+internal sealed class Argument {
+    public required string Name { get; init; }
+    public int Type { get; init; }
+}
 internal sealed class SourceInfo { public int Offset { get; init; } public int? File { get; init; } public int Line { get; init; } }
 internal sealed class Globals {
     public int GlobalCount { get; init; }

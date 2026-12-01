@@ -258,6 +258,22 @@ revision and opcode hash are checked separately by the build tooling and loader.
   named arguments, `arglist` and safe-navigation instructions remain outside this slice.
 - Implements nested `sleep()`, `spawn()` with copied local bindings and shared
   list/object references, and `set waitfor = 0` detachment on actual suspension.
+- `rand(low, high)` accepts two positional integers from −32,768 through
+  32,767, with `low <= high`. Both endpoints are possible. A singleton range
+  returns that value and advances the stream by one draw. Each runtime owns
+  its random state. A `rand_seed(seed)` statement resets that stream, so
+  repeating the same seed and call order reproduces the same results. Seeds
+  must be integral and between −16,777,216 and 16,777,216 inclusive.
+  First use without an explicit seed initializes the stream from the clock.
+  The runtime reserves work before initializing, resetting or advancing it.
+  Each draw uses the upper 24 bits of one MT19937 word to form a fraction,
+  multiplies it by the inclusive range width in single precision, truncates
+  the product and adds the lower endpoint. Differential fixtures compare
+  seeded values against Linux BYOND 516.1688, including cases where using
+  all 32 bits changes the result by one. BYOND documents that sequences
+  can vary by system.
+  [MT19937 specification](https://eel.is/c++draft/rand.eng.mers) ·
+  [BYOND seed reference](https://secure.byond.com/docs/ref/#/proc/rand_seed)
 - Provides deterministic virtual decisecond time; equal-time continuations are
   FIFO. `AdvanceBy(0)` drains currently runnable work. A per-call instruction
   budget detects non-yielding/infinite zero-delay loops. Call-frame and immediate

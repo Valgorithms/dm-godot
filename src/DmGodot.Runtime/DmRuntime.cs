@@ -1214,6 +1214,14 @@ public sealed partial class DmRuntime {
                             frame.Push(new DmValue(NewMatrix(Arguments(frame, mode, count))));
                             break;
                         }
+                        if (reference.Kind == 11 && Data.Procs[reference.Value] is { Bytecode: not { Length: > 0 } } random &&
+                            random.Name is "rand" or "rand_seed") {
+                            var seed = random.Name == "rand_seed";
+                            if (reference.Value != (seed ? Project.NativeRandSeedProcId : Project.NativeRandProcId))
+                                throw new CompatibilityException($"Unrecognized native declaration for '{random.Name}' is not implemented.");
+                            CallRandom(frame, seed);
+                            break;
+                        }
                         if (reference.Kind == 11 && Data.Procs[reference.Value] is var global &&
                             global.Bytecode is not { Length: > 0 } && CompiledProject.IsAtomPredicateName(global.Name)) {
                             if (!Project.IsBoundAtomPredicate(reference.Value))

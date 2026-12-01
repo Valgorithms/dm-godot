@@ -5879,6 +5879,154 @@ foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
     }));
 }
 
+foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
+    const string comparator = "proc_value_cmp";
+    const string comparatorPath = "/proc/proc_value_cmp";
+    JsonNode RootProc(JsonArray procs, string name) =>
+        procs.Single(p => p!["Name"]!.GetValue<string>() == name && (p["OwningTypeId"]?.GetValue<int>() ?? 0) == 0)!;
+    DmRuntime ProcRuntime(CompiledProject project) {
+        var runtime = new DmRuntime(project);
+        runtime.Boot();
+        return runtime;
+    }
+    void ChangePush(JsonNode json, int id) {
+        var proc = RootProc(json["Procs"]!.AsArray(), "test_proc_value_push");
+        var bytes = Convert.FromBase64String(proc["Bytecode"]!.GetValue<string>());
+        Check(bytes[0] == (byte)DreamProcOpcode.PushProc, "The compiler no longer emits a proc literal at entry.");
+        BitConverter.GetBytes(id).CopyTo(bytes, 1);
+        proc["Bytecode"] = Convert.ToBase64String(bytes);
+    }
+
+    tests.Add(($"compiler proc literals retain identity in fields, arguments, return values and lists: {artifact}", () => {
+        var project = CompiledProject.Load(artifact);
+        var runtime = ProcRuntime(project);
+        runtime.InvokeGlobal("test_storage_allocate");
+        var subject = (DmObject)runtime.GetGlobal("storage_last").Value!;
+        runtime.InvokeGlobal("test_proc_value_push");
+        var literal = runtime.GetGlobal("proc_value_saved");
+        runtime.InvokeGlobal("test_proc_value_storage", new DmValue(subject));
+        Check(!literal.IsNull && literal.Value is not string && literal == subject.Variables["nullable"] &&
+            literal == runtime.GetGlobal("proc_value_saved"), "Storage, a list, a call or a return changed the proc reference.");
+        runtime.InvokeGlobal("test_proc_value_compare", literal);
+        Check(((DmList)runtime.GetGlobal("proc_value_result").Value!).Values.SequenceEqual(new DmValue[] { 1, 0, 0, 0, 1 }),
+            "A proc lost its identity/truth or compared equal to text, null or another declaration.");
+        runtime.InvokeGlobal("test_proc_value_format");
+        Check(runtime.GetGlobal("proc_value_result").Value is comparatorPath, "Interpolation lost the canonical path.");
+        runtime.InvokeGlobal("test_proc_value_keys");
+        Check(((DmList)runtime.GetGlobal("proc_value_result").Value!).Values.SequenceEqual(new DmValue[] { 3, "global", "text", "other" }),
+            "Ordinary list keys conflated pointer, path text and a second procedure.");
+        runtime.InvokeGlobal("test_proc_value_foreach");
+        Check(((DmList)runtime.GetGlobal("proc_value_result").Value!).Values.SequenceEqual(new DmValue[] { literal, "between", literal }),
+            "List enumeration lost the order or identity of repeated proc values.");
+        var previous = runtime.GetGlobal("proc_value_result");
+        Throws(() => runtime.InvokeGlobal("test_proc_value_call"), "Opcode CallStatement");
+        Throws(() => runtime.InvokeGlobal("test_proc_value_member"), "unambiguous executable global DM procedure");
+        Check(runtime.GetGlobal("proc_value_calls").Value is 0f && runtime.GetGlobal("proc_value_result") == previous,
+            "An unsupported call/reference executed its target or assigned a result.");
+
+        var sameProject = ProcRuntime(project);
+        sameProject.InvokeGlobal("test_proc_value_push");
+        var otherProject = ProcRuntime(CompiledProject.Load(artifact));
+        otherProject.InvokeGlobal("test_proc_value_push");
+        Check(literal == sameProject.GetGlobal("proc_value_saved") && literal != otherProject.GetGlobal("proc_value_saved"),
+            "Proc identity failed to use the owning compiled project.");
+    }));
+
+    tests.Add(($"proc literal binding excludes native, member, ambiguous and invalid IDs: {artifact}", () => {
+        foreach (var alteration in new[] { "first", "native", "verb", "unlisted", "duplicate id", "duplicate name",
+            "no body", "no source", "method table", "initializer", "invalid name", "long name", "negative", "past end", "last" }) {
+            var json = JsonNode.Parse(File.ReadAllText(artifact))!;
+            var procs = json["Procs"]!.AsArray();
+            var declaration = RootProc(procs, comparator);
+            var target = procs.IndexOf(declaration);
+            var globals = json["GlobalProcs"]!.AsArray();
+            switch (alteration) {
+                case "first": target = 0; break; // The real first table slot is a native member.
+                case "native": target = procs.IndexOf(RootProc(procs, "rand")); break;
+                case "verb": declaration["IsVerb"] = true; break;
+                case "unlisted": globals.RemoveAt(globals.Select(n => n!.GetValue<int>()).ToList().IndexOf(target)); break;
+                case "duplicate id": globals.Add(target); break;
+                case "duplicate name": procs.Add(declaration.DeepClone()); globals.Add(procs.Count - 1); break;
+                case "no body": declaration["Bytecode"] = ""; break;
+                case "no source": declaration["SourceInfo"] = new JsonArray(); break;
+                case "method table": json["Types"]![TypeId(json, "/datum/storage_only")]!["Procs"]!.AsArray().Add(new JsonArray(target)); break;
+                case "initializer": json["Types"]![TypeId(json, "/datum/storage_only")]!["InitProc"] = target; break;
+                case "invalid name": declaration["Name"] = "invalid/proc"; break;
+                case "long name": declaration["Name"] = new string('a', 129); break;
+                case "negative": target = -1; break;
+                case "past end": target = procs.Count; break;
+                case "last":
+                    var added = declaration.DeepClone();
+                    added["Name"] = "Mixed_" + new string('A', 122); // Exactly 128 ASCII characters.
+                    target = procs.Count;
+                    procs.Add(added);
+                    globals.Add(target);
+                    break;
+            }
+            ChangePush(json, target);
+            var runtime = ProcRuntime(CompiledProject.Parse(json.ToJsonString()));
+            if (alteration == "last") {
+                runtime.InvokeGlobal("test_proc_value_push");
+                runtime.InvokeGlobal("test_proc_value_format");
+                Check((string?)runtime.GetGlobal("proc_value_result").Value == "/proc/Mixed_" + new string('A', 122),
+                    "The final in-range ID or case-sensitive bounded name was lost.");
+            } else {
+                Throws(() => runtime.InvokeGlobal("test_proc_value_push"), alteration is "negative" or "past end"
+                    ? $"Invalid procedure index {target}." : "unambiguous executable global DM procedure");
+                Check(runtime.GetGlobal("proc_value_saved").IsNull, "A failed reference load assigned its destination.");
+            }
+            Check(runtime.GetGlobal("proc_value_calls").Value is 0f, "Loading a proc value ran DM code.");
+        }
+
+        var truncated = JsonNode.Parse(File.ReadAllText(artifact))!;
+        RootProc(truncated["Procs"]!.AsArray(), "test_proc_value_push")["Bytecode"] =
+            Convert.ToBase64String([(byte)DreamProcOpcode.PushProc, 0, 0]);
+        Throws(() => CompiledProject.Parse(truncated.ToJsonString()), "Truncated bytecode operand");
+        var tagged = JsonNode.Parse(File.ReadAllText(artifact))!;
+        var procedures = tagged["Procs"]!.AsArray();
+        var slot = tagged["Globals"]!["Names"]!.AsArray().Select(n => n!.GetValue<string>()).ToList().IndexOf("proc_value_saved");
+        tagged["Globals"]!["Globals"]![slot.ToString()] = new JsonObject { ["type"] = 2, ["value"] = procedures.IndexOf(RootProc(procedures, comparator)) };
+        Throws(() => ProcRuntime(CompiledProject.Parse(tagged.ToJsonString())), "Compiler value kind 2 is not implemented.");
+    }));
+
+    tests.Add(($"a proc literal dispatch has bounded work independent of the global table size: {artifact}", () => {
+        int PushCost(int additions) {
+            var project = StartupProject(artifact, globalInitializer: "test_proc_value_push", worldInitializer: "test_dispatch_world",
+                configure: json => {
+                    var procs = json["Procs"]!.AsArray();
+                    var globals = json["GlobalProcs"]!.AsArray();
+                    var declaration = RootProc(procs, comparator);
+                    for (var i = 0; i < additions; i++) {
+                        var added = declaration.DeepClone();
+                        added["Name"] = $"fixture_extra_{i}";
+                        globals.Add(procs.Count);
+                        procs.Add(added);
+                    }
+                });
+            using var phase = new DmStartupSession(project);
+            Check(!phase.AdvanceGlobals(1), "Pushing a proc path completed the initializer before assignment.");
+            var cost = phase.GlobalWork!.Value.StepSpent;
+            Check(phase.AdvanceGlobals(32), "Saving a proc path started the target.");
+            var world = phase.Advance() ?? throw new Exception("Completed proc literal initializer did not publish.");
+            Check(world.GetGlobal("proc_value_saved").ToString() == comparatorPath && world.GetGlobal("proc_value_calls").Value is 0f,
+                "Stepping a proc literal changed its value or ran it.");
+            return cost;
+        }
+        var cost = PushCost(0);
+        Check(cost > 0 && PushCost(256) == cost, "A PushProc dispatch consumed unbounded or unmetered work.");
+    }));
+
+    if (artifact == semanticsPath)
+        tests.Add(("the Civ13-shaped sort guard returns the original short list without calling its comparator", () => {
+            var runtime = ProcRuntime(CompiledProject.Load(artifact));
+            foreach (var items in new[] { new DmList(), new DmList { Values = { 42 } } }) {
+                runtime.InvokeGlobal("test_proc_value_sort", new DmValue(items));
+                Check(ReferenceEquals(runtime.GetGlobal("proc_value_result").Value, items) &&
+                    runtime.GetGlobal("proc_value_calls").Value is 0f, "Short sort replaced the list or entered its comparator.");
+            }
+        }));
+}
+
 var failed = 0;
 foreach (var (name, run) in tests) {
     try { run(); Console.WriteLine($"PASS {name}"); }

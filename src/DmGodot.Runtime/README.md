@@ -204,6 +204,15 @@ revision and opcode hash are checked separately by the build tooling and loader.
   Movable constructors receive their turf as argument 1 with `loc` already set.
 - Executes `world.New()` and global/instance procedure calls using explicit call
   frames. Numeric values use `float`, matching the currently targeted DM model.
+- `PushProc` loads a reference to a named global DM procedure with executable
+  bytecode and source metadata. The name must be a unique ASCII identifier
+  of at most 128 characters. Repeated loads of the declaration in one project
+  compare equal. The reference is truthy, retains its identity when passed
+  as an argument or used as a list key, and displays the case-preserving
+  path `/proc/name`. A string containing that path compares unequal.
+  The runtime rejects unsupported targets, including member procedures,
+  verbs and native stubs. Indirect invocation with `call(reference)` and
+  tagged procedure constants in compiler defaults remain unsupported.
 - Allocates ordinary datums with inherited type initialization and `New()` on explicit
   construction continuations. Initializers run once through their inherited super chain;
   constructor results are discarded and creation returns the allocated object. Normal

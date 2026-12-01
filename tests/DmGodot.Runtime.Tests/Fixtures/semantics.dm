@@ -1185,3 +1185,40 @@ var/list/update_capture
 /proc/test_update_screen_fault()
     test_update_screens()
     test_world_tick_usage()
+
+var/increment_result = "untouched"
+var/increment_source = 1
+var/increment_limit = 4
+var/increment_last
+
+/proc/test_increment_values(value)
+    var/post_local = value
+    var/pre_local = value
+    var/post = post_local++
+    var/pre = ++pre_local
+    increment_result = list(post, post_local, pre, pre_local)
+
+/proc/test_increment_order(value)
+    var/x = value
+    increment_result = list(++x, x, x++, x)
+
+/proc/test_increment_loop(first, last)
+    var/i
+    for(i = first, i <= last, i++)
+        increment_last = i
+    increment_result = i
+
+/proc/test_increment_globals()
+    test_increment_loop(increment_source, increment_limit)
+
+/proc/test_increment_argument(value)
+    increment_result = ++value
+
+/proc/test_increment_global()
+    increment_result = increment_source++
+
+/proc/test_increment_field(datum/storage_only/subject)
+    increment_result = subject.scalar++
+
+/proc/test_increment_index(list/subject)
+    increment_result = ++subject[1]

@@ -1371,6 +1371,23 @@ public sealed partial class DmRuntime {
                     }
                     case DreamProcOpcode.BooleanNot: frame.Push(frame.Pop().IsTruthy ? 0 : 1); break;
                     case DreamProcOpcode.Negate: frame.Push(-frame.Pop().Number); break;
+                    case DreamProcOpcode.Increment: case DreamProcOpcode.PreIncrement: {
+                        var reference = frame.Reader.Reference();
+                        if (reference.Kind != 9)
+                            throw new CompatibilityException("Increment requires a local variable.");
+                        if (reference.Value >= frame.Proc.MaxVariableId)
+                            throw new CompatibilityException("Increment refers to an invalid local slot.");
+                        var previous = frame.Locals[reference.Value];
+                        var number = previous.Value switch {
+                            null => 0f,
+                            float value when float.IsFinite(value) => value,
+                            _ => throw new CompatibilityException("Local increment requires a finite number or null.")
+                        };
+                        DmValue next = number + 1f;
+                        frame.Push(opcode == DreamProcOpcode.Increment ? previous : next);
+                        frame.Locals[reference.Value] = next;
+                        break;
+                    }
                     case DreamProcOpcode.Add: { var right = frame.Pop(); var left = frame.Pop(); frame.Push(Add(left, right)); break; }
                     case DreamProcOpcode.Subtract: { var right = frame.Pop(); var left = frame.Pop(); frame.Push(Subtract(left, right)); break; }
                     case DreamProcOpcode.Multiply: Binary(frame, (a, b) => a * b); break;

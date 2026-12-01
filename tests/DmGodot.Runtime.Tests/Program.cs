@@ -5727,6 +5727,105 @@ foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
     }));
 }
 
+foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
+    tests.Add(($"local increment stores the binary32 sum and returns the old or new value: {artifact}", () => {
+        var runtime = new DmRuntime(CompiledProject.Load(artifact));
+        runtime.Boot();
+        foreach (var (original, next) in new (DmValue, float)[] {
+            (DmValue.Null, 1), (0, 1), (-0f, 1), (-2, -1), (-0.5f, 0.5f), (0.25f, 1.25f),
+            (16_777_215, 16_777_216), (16_777_216, 16_777_216), (16_777_218, 16_777_220),
+            (-16_777_218, -16_777_216), (-16_777_220, -16_777_220), (float.MaxValue, float.MaxValue)
+        }) {
+            runtime.InvokeGlobal("test_increment_values", original);
+            var values = ((DmList)runtime.GetGlobal("increment_result").Value!).Values;
+            Check(values.SequenceEqual(new DmValue[] { original, next, next, next }),
+                "Postfix/prefix expression results differ from the stored local values.");
+            if (original.Value is float number)
+                Check(BitConverter.SingleToInt32Bits(values[0].Number) == BitConverter.SingleToInt32Bits(number),
+                    "Postfix changed the original number's bits.");
+        }
+        runtime.InvokeGlobal("test_increment_order", 2);
+        Check(((DmList)runtime.GetGlobal("increment_result").Value!).Values.SequenceEqual(new DmValue[] { 3, 3, 3, 4 }),
+            "A prefix or postfix effect was reordered relative to an adjacent read of the same local.");
+    }));
+
+    tests.Add(($"increment rejects unsupported values, lvalues and undeclared local slots before writing: {artifact}", () => {
+        var runtime = new DmRuntime(CompiledProject.Load(artifact));
+        runtime.Boot();
+        runtime.InvokeGlobal("test_storage_allocate");
+        var subject = (DmObject)runtime.GetGlobal("storage_last").Value!;
+        var list = new DmList();
+        list.Values.Add(3);
+        foreach (var invalid in new DmValue[] { float.PositiveInfinity, float.NegativeInfinity, float.NaN, "3",
+            new(new DmResource("fixture")), new(list), new(new DmAssocList()), new(subject), new(new object()) })
+            foreach (var proc in new[] { "test_increment_values", "test_increment_order" })
+                Throws(() => runtime.InvokeGlobal(proc, invalid), "finite number or null");
+        Throws(() => runtime.InvokeGlobal("test_increment_argument", 1), "requires a local variable");
+        Throws(() => runtime.InvokeGlobal("test_increment_global"), "requires a local variable");
+        Throws(() => runtime.InvokeGlobal("test_increment_field", new DmValue(subject)), "requires a local variable");
+        Throws(() => runtime.InvokeGlobal("test_increment_index", new DmValue(list)), "requires a local variable");
+        Check(runtime.GetGlobal("increment_result").Value is "untouched" && runtime.GetGlobal("increment_source").Value is 1f &&
+            subject.Variables["scalar"].Value is 7f && list.Values.Single().Value is 3f,
+            "A rejected operand changed a destination or a referenced value.");
+
+        foreach (var (opcode, local) in new[] { (DreamProcOpcode.Increment, 0), (DreamProcOpcode.PreIncrement, 1) }) {
+            var json = JsonNode.Parse(File.ReadAllText(artifact))!;
+            var proc = json["Procs"]!.AsArray().Single(n => n!["Name"]!.GetValue<string>() == "test_increment_values")!;
+            var bytes = Convert.FromBase64String(proc["Bytecode"]!.GetValue<string>());
+            var offset = bytes.AsSpan().IndexOf(new byte[] { (byte)opcode, 9, (byte)local });
+            Check(offset >= 0, $"The fixture no longer emits {opcode} on local {local}.");
+            // The exclusive declared-local count can still be a physically addressable byte slot.
+            bytes[offset + 2] = checked((byte)proc["MaxVariableId"]!.GetValue<int>());
+            proc["Bytecode"] = Convert.ToBase64String(bytes);
+            var broken = new DmRuntime(CompiledProject.Parse(json.ToJsonString()));
+            broken.Boot();
+            Throws(() => broken.InvokeGlobal("test_increment_values", 1), "invalid local slot");
+            Check(broken.GetGlobal("increment_result").Value is "untouched", "An undeclared local completed the expression.");
+        }
+    }));
+
+    tests.Add(($"postfix loops preserve stepped execution and exhaust the cumulative budget: {artifact}", () => {
+        CompiledProject LoopProject(float start, float limit) => StartupProject(artifact,
+            globalInitializer: "test_increment_globals", worldInitializer: "test_dispatch_world", configure: json => {
+                var names = json["Globals"]!["Names"]!.AsArray().Select(n => n!.GetValue<string>()).ToList();
+                var values = json["Globals"]!["Globals"]!;
+                values[names.IndexOf("increment_source").ToString()] = start;
+                values[names.IndexOf("increment_limit").ToString()] = limit;
+            });
+        var finite = LoopProject(1, 4);
+        int Run(int chunk) {
+            using var phase = new DmStartupSession(finite);
+            var steps = 0;
+            while (!phase.AdvanceGlobals(chunk))
+                Check(++steps < 1000, "A finite four-iteration loop failed to complete.");
+            var work = phase.GlobalWork!.Value.Remaining;
+            var world = phase.Advance() ?? throw new Exception("Completed loop did not publish.");
+            Check(world.GetGlobal("increment_last").Value is 4f && world.GetGlobal("increment_result").Value is 5f,
+                "A discarded postfix result changed the loop body or terminal counter.");
+            return work;
+        }
+        Check(Run(1) == Run(1024), "Changing the dispatch slice changed the cumulative cost of the loop.");
+
+        using var stuck = new DmStartupSession(LoopProject(16_777_216, 16_777_216));
+        var previous = DmRuntime.DefaultInstructionBudget;
+        Throws(() => {
+            while (!stuck.AdvanceGlobals(512)) {
+                var work = stuck.GlobalWork!.Value;
+                Check(work.StepSpent > 0 && work.Remaining == previous - work.StepSpent, "A resumed loop received more work.");
+                previous = work.Remaining;
+            }
+        }, "budget exhausted");
+        Check(stuck.GlobalWork!.Value.Remaining == 0 && stuck.PendingThreads == 0, "A stalled float counter escaped the startup meter.");
+        StartupError<InvalidOperationException>(() => stuck.Advance());
+
+        var bounded = new DmRuntime(CompiledProject.Load(artifact)) { InstructionBudget = 256 };
+        bounded.Boot();
+        Throws(() => bounded.InvokeGlobal("test_increment_loop", 0, float.PositiveInfinity), "budget exhausted");
+        Check(bounded.GetGlobal("increment_last").Number > 1 && bounded.GetGlobal("increment_result").Value is "untouched",
+            "An unbounded loop failed to run its prefix or published a terminal value.");
+    }));
+}
+
 var failed = 0;
 foreach (var (name, run) in tests) {
     try { run(); Console.WriteLine($"PASS {name}"); }

@@ -1808,6 +1808,154 @@ tests.Add(("optimized list AppendNoPush keeps the preceding stack value", () => 
 
 foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
     DmList Positional(params DmValue[] values) { var list = new DmList(); list.Values.AddRange(values); return list; }
+    DmRuntime ResizeRuntime(int budget = DmRuntime.DefaultInstructionBudget) {
+        var runtime = new DmRuntime(CompiledProject.Load(artifact)) { InstructionBudget = budget };
+        runtime.Boot();
+        return runtime;
+    }
+
+    tests.Add(($"timer PreInit grows its aliased bucket list to 600 null slots: {artifact}", () => {
+        var runtime = ResizeRuntime();
+        runtime.InvokeGlobal("test_timer_preinit");
+        var aliases = ((DmList)runtime.GetGlobal("list_len_result").Value!).Values;
+        var buckets = (DmList)aliases[0].Value!;
+        Check(ReferenceEquals(buckets, aliases[1].Value) && buckets.Values.Count == 600 && buckets.Values.All(v => v.IsNull),
+            "The timer field and its original alias did not share 600 null buckets.");
+        runtime.InvokeGlobal("test_storage_allocate");
+        var entry = runtime.GetGlobal("storage_last");
+        buckets.Set(1, entry);
+        buckets.Set(300, "removed");
+        buckets.Set(600, entry);
+        runtime.InvokeGlobal("test_list_len_set", aliases[1], 299);
+        Check(runtime.GetGlobal("list_len_result").Value is 299f && buckets.Values.Count == 299 && buckets.Get(1) == entry,
+            "Shrinking changed the retained entry or assignment expression.");
+        runtime.InvokeGlobal("test_list_len_discard", aliases[0], 600);
+        Check(ReferenceEquals(runtime.GetGlobal("list_len_result").Value, buckets) && buckets.Values.Count == 600 &&
+            buckets.Get(1) == entry && buckets.Values.Skip(1).All(v => v.IsNull), "Regrowth restored removed values.");
+        runtime.InvokeGlobal("test_list_len_set", aliases[0], 0);
+        Check(buckets.Values.Count == 0 && runtime.GetGlobal("list_len_result").Value is 0f, "Clearing left live buckets.");
+        runtime.InvokeGlobal("test_list_len_set", aliases[1], 3);
+        Check(buckets.Values.Count == 3 && buckets.Values.All(v => v.IsNull), "Regrowth of a cleared list exposed stale values.");
+
+        foreach (var newLength in new[] { 1, 4 }) {
+            var original = Positional(entry, "middle", entry);
+            var seen = Positional(DmValue.Null, DmValue.Null, DmValue.Null);
+            runtime.InvokeGlobal("test_list_len_snapshot", new DmValue(original), new DmValue(seen), newLength);
+            Check(original.Values.Count == newLength && seen.Values.SequenceEqual(new DmValue[] { entry, "middle", entry }) &&
+                runtime.GetGlobal("list_len_result").Value is 3f, "Resizing the live list changed a running enumeration.");
+        }
+    }));
+
+    tests.Add(($"list.len preserves associations on growth and refuses unimplemented partial trims atomically: {artifact}", () => {
+        var runtime = ResizeRuntime();
+        runtime.InvokeGlobal("test_storage_allocate");
+        var member = runtime.GetGlobal("storage_last");
+        var target = Positional("keep", member, "keep", member, "trailing");
+        target.Associations[member] = "payload";
+        target.Associations["keep"] = member;
+        var associationAlias = target.Associations;
+        var prefix = target.Values.ToArray();
+        foreach (var length in new[] { 5, 7 }) {
+            runtime.InvokeGlobal("test_list_len_set", new DmValue(target), length);
+            Check(runtime.GetGlobal("list_len_result").Number == length && target.Values.Count == length &&
+                target.Values.Take(prefix.Length).SequenceEqual(prefix) && target.Values.Skip(prefix.Length).All(v => v.IsNull) &&
+                ReferenceEquals(target.Associations, associationAlias) && target.Get(member).Value is "payload" && target.Get("keep") == member,
+                "Growth or an equal-length assignment changed list identity, order, or associations.");
+        }
+        var capacity = target.Values.Capacity;
+        // Native removes the association for a duplicate key in the discarded suffix.
+        // Until partial associative trims are supported, both occurrences and mappings must survive.
+        Throws(() => runtime.InvokeGlobal("test_list_len_set", new DmValue(target), 2), "Partial shrink of a list with associations");
+        Check(target.Values.Count == 7 && target.Values.Capacity == capacity && target.Values.Take(prefix.Length).SequenceEqual(prefix) &&
+            target.Associations.Count == 2 && target.Get(member).Value is "payload" && target.Get("keep") == member &&
+            runtime.GetGlobal("list_len_result").Value is 7f, "A denied partial trim changed an alias or result.");
+        runtime.InvokeGlobal("test_list_len_set", new DmValue(target), 0);
+        Check(target.Values.Count == 0 && associationAlias.Count == 0 && target.Get(member).IsNull &&
+            target.Get("keep").IsNull, "Clearing mixed contents retained an association through an alias.");
+        runtime.InvokeGlobal("test_list_len_set", new DmValue(target), 4);
+        runtime.InvokeGlobal("test_registry_argument", new DmValue(target), member);
+        Check(target.Values.Count == 5 && target.Values.Take(4).All(v => v.IsNull) && target.Values[4] == member &&
+            target.Get(member).IsNull, "Reintroducing a cleared key restored its former association.");
+    }));
+
+    tests.Add(($"list.len rejects unsupported lengths and receivers before publication: {artifact}", () => {
+        var runtime = ResizeRuntime();
+        var target = Positional("original");
+        foreach (var value in new DmValue[] { -1, 1.5f, 100_001, float.MaxValue, float.NaN, float.PositiveInfinity,
+            float.NegativeInfinity, DmValue.Null, "3", new(new DmList()) })
+            Throws(() => runtime.InvokeGlobal("test_list_len_set", new DmValue(target), value), "list.len");
+        var strict = new DmAssocList();
+        strict.Set("key", 9);
+        Throws(() => runtime.InvokeGlobal("test_list_len_set", new DmValue(strict), 0), "Mutation of alist.len");
+        Throws(() => runtime.InvokeGlobal("test_storage_write", new DmValue(target), 1), "Cannot assign field 'scalar'");
+        Check(target.Values.Count == 1 && target.Get(1).Value is "original" && strict.Get("key").Value is 9f &&
+            runtime.GetGlobal("list_len_result").Value is "untouched", "Rejected lengths or fields mutated their receivers.");
+
+        // An externally supplied ordinary list can already exceed the supported live length.
+        target.Values.AddRange(new DmValue[100_000]);
+        Throws(() => runtime.InvokeGlobal("test_list_len_set", new DmValue(target), 0), "Existing list exceeds the supported resize limit");
+        Check(target.Values.Count == 100_001 && target.Get(1).Value is "original", "An oversized source was partially cleared.");
+    }));
+
+    tests.Add(($"list.len reserves backing, logical slots and shrink work before mutation: {artifact}", () => {
+        var limited = ResizeRuntime(256);
+        var ample = ResizeRuntime(1_000_000);
+        var target = Positional(Enumerable.Repeat(new DmValue("retained"), 160).ToArray());
+        target.Associations["retained"] = 42;
+        target.Values.Capacity = 160;
+        Throws(() => limited.InvokeGlobal("test_list_len_set", new DmValue(target), 161), "Instruction budget exhausted");
+        Check(target.Values.Count == 160 && target.Values.Capacity == 160 && target.Get("retained").Value is 42f &&
+            limited.GetGlobal("list_len_result").Value is "untouched", "Unfunded backing growth changed the list.");
+        target.Values.Capacity = 161;
+        limited.InvokeGlobal("test_list_len_set", new DmValue(target), 161);
+        Check(target.Values[^1].IsNull && target.Values.Count == 161 && target.Get("retained").Value is 42f,
+            "The funded growth lost padding or an association.");
+        var populated = Positional(Enumerable.Repeat(new DmValue("kept"), 512).ToArray());
+        Throws(() => limited.InvokeGlobal("test_list_len_set", new DmValue(populated), 1), "Instruction budget exhausted");
+        Check(populated.Values.Count == 512 && populated.Values.All(v => v.Value is "kept") &&
+            limited.GetGlobal("list_len_result").Value is 161f, "Unfunded shrinking removed part of the suffix.");
+
+        foreach (var sparse in new[] { Positional("key"), new DmList() }) {
+            // The public list representation can have an orphaned association even at zero positional length.
+            var count = sparse.Values.Count;
+            var associationAlias = sparse.Associations;
+            associationAlias["key"] = "value";
+            var dictionarySize = associationAlias.EnsureCapacity(512);
+            Throws(() => limited.InvokeGlobal("test_list_len_set", new DmValue(sparse), 0), "budget exhausted during list length shrink");
+            Check(sparse.Values.Count == count && sparse.Get("key").Value is "value" &&
+                associationAlias.EnsureCapacity(0) == dictionarySize && limited.GetGlobal("list_len_result").Value is 161f,
+                "Unfunded clearing partially removed a sparse dictionary or its key.");
+            ample.InvokeGlobal("test_list_len_set", new DmValue(sparse), 0);
+            Check(sparse.Values.Count == 0 && associationAlias.Count == 0 && sparse.Get("key").IsNull,
+                "A funded sparse clear left a live or orphaned association.");
+        }
+
+        foreach (var capacity in new[] { 2, 6 }) {
+            var list = Positional("key", 3);
+            list.Values.Capacity = capacity;
+            list.Associations["key"] = 5;
+            var previous = ample.GetGlobal("list_len_result");
+            // Resizing to six needs six allocated backing slots, or four new logical slots
+            // if capacity is already available. Leave exactly one less than that amount.
+            var required = capacity == 2 ? 6 : 4;
+            var reserved = 100_000 - required;
+            Throws(() => ample.InvokeGlobal("test_list_len_reserve", new DmValue(list), 6, reserved), "List allocation budget exhausted");
+            Check(list.Values.Count == 2 && list.Values.Capacity == capacity && list.Get("key").Value is 5f &&
+                ample.GetGlobal("list_len_result") == previous, "Allocation exhaustion changed the receiver or its capacity.");
+            ample.InvokeGlobal("test_list_len_reserve", new DmValue(list), 6, reserved - 1);
+            Check(list.Values.Count == 6 && list.Values.Skip(2).All(v => v.IsNull) && list.Get("key").Value is 5f,
+                "Exactly funded growth did not preserve the associations.");
+        }
+        var churn = Positional("prefix");
+        var before = ample.GetGlobal("list_len_result");
+        Throws(() => ample.InvokeGlobal("test_list_len_churn", new DmValue(churn), 50_001, 1), "List allocation budget exhausted");
+        Check(churn.Values.Count == 1 && churn.Get(1).Value is "prefix" && churn.Values.Capacity >= 50_001 &&
+            ample.GetGlobal("list_len_result") == before, "Shrink refunded allocation credit or an unfunded regrowth partially ran.");
+        var atLimit = new DmList();
+        ample.InvokeGlobal("test_list_len_set", new DmValue(atLimit), 100_000);
+        Check(atLimit.Values.Count == 100_000 && atLimit.Values.All(v => v.IsNull), "Exactly the supported length failed to grow.");
+    }));
+
     tests.Add(($"list append keeps duplicate datum references, expression identity and associations: {artifact}", () => {
         var runtime = new DmRuntime(CompiledProject.Load(artifact));
         runtime.Boot();

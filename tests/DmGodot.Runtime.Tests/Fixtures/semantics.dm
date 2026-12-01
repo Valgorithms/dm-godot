@@ -642,3 +642,17 @@ var/registry_result
     var/list/reserved[slots]
     if (reserved.len == slots)
         registry_result = (target += item)
+
+var/istype_result
+
+/proc/test_istype_dynamic(candidate, target)
+    istype_result = istype(candidate, target)
+
+/proc/test_istype_literal(candidate)
+    istype_result = istype(candidate, /datum/type_family/zeta)
+
+/proc/test_istype_inferred(datum/type_family/zeta/candidate)
+    istype_result = istype(candidate)
+
+/proc/test_istype_allocate()
+    istype_result = new /datum/type_elsewhere

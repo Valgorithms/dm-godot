@@ -1683,6 +1683,108 @@ foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
 
 
 
+
+foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
+    tests.Add(($"istype follows compiled parent types for dynamic, literal and inferred targets: {artifact}", () => {
+        var json = JsonNode.Parse(File.ReadAllText(artifact))!;
+        var runtime = new DmRuntime(CompiledProject.Parse(json.ToJsonString()));
+        runtime.Boot();
+        runtime.InvokeGlobal("test_istype_allocate");
+        var candidate = runtime.GetGlobal("istype_result");
+        Check(candidate.Value is DmObject { TypePath: "/datum/type_elsewhere" }, "Fixture did not allocate the redirected child.");
+        var obj = (DmObject)candidate.Value!;
+        obj.Variables["type"] = new DmValue(new DmTypeReference(TypeId(json, "/mob"), "/mob"));
+        DmValue Type(string path) => new(new DmTypeReference(TypeId(json, path), path));
+        void Query(DmValue value, string type, float expected) {
+            runtime.InvokeGlobal("test_istype_dynamic", value, Type(type));
+            Check(runtime.GetGlobal("istype_result").Value is float result && result == expected,
+                $"Unexpected istype result for {type}, expected {expected}.");
+        }
+        Query(candidate, "/datum/type_elsewhere", 1);
+        Query(candidate, "/datum/type_family/zeta", 1);
+        Query(candidate, "/datum/type_family", 1);
+        Query(candidate, "/datum", 1);
+        Query(candidate, "/datum/type_family/alpha", 0);
+        Query(candidate, "/datum/type_family/zeta/deep", 0);
+        Query(candidate, "/mob", 0);
+        Query(DmValue.Null, "/datum", 0);
+        var mob = new DmValue(new DmObject(TypeId(json, "/mob"), "/mob"));
+        Query(mob, "/atom/movable", 1);
+        Query(mob, "/datum", 1);
+        foreach (var proc in new[] { "test_istype_literal", "test_istype_inferred" }) {
+            runtime.InvokeGlobal(proc, candidate);
+            Check(runtime.GetGlobal("istype_result").Value is 1f, "Redirected child did not match the compiled type target.");
+            runtime.InvokeGlobal(proc, mob);
+            Check(runtime.GetGlobal("istype_result").Value is 0f, "Unrelated object matched the compiled type target.");
+            runtime.InvokeGlobal(proc, DmValue.Null);
+            Check(runtime.GetGlobal("istype_result").Value is 0f, "Null matched the compiled datum target.");
+        }
+    }));
+    tests.Add(($"istype rejects unsupported representations and inconsistent type identity before assignment: {artifact}", () => {
+        var json = JsonNode.Parse(File.ReadAllText(artifact))!;
+        var runtime = new DmRuntime(CompiledProject.Parse(json.ToJsonString()));
+        runtime.Boot();
+        runtime.InvokeGlobal("test_istype_allocate");
+        var original = runtime.GetGlobal("istype_result");
+        var datumId = TypeId(json, "/datum");
+        var target = new DmValue(new DmTypeReference(datumId, "/datum"));
+        void Reject(DmValue value, DmValue type, string reason) {
+            Throws(() => runtime.InvokeGlobal("test_istype_dynamic", value, type), reason);
+            Check(ReferenceEquals(runtime.GetGlobal("istype_result").Value, original.Value),
+                "A rejected type check overwrote its destination.");
+        }
+        foreach (var value in new DmValue[] { 0, "", target, new(new DmList()), new(new DmAssocList()) })
+            Reject(value, target, "not implemented");
+        foreach (var type in new DmValue[] { DmValue.Null, "/datum", original, new(new DmList()),
+                 new(new DmTypeReference(0, "/")), new(new DmTypeReference(TypeId(json, "/list"), "/list")) })
+            Reject(DmValue.Null, type, "not implemented");
+        Reject(new DmValue(new DmObject(TypeId(json, "/list"), "/list")), target, "not implemented");
+        Reject(new DmValue(new DmObject(-1, "/datum")), target, "identity");
+        Reject(new DmValue(new DmObject(datumId, "/other")), target, "identity");
+        Reject(DmValue.Null, new DmValue(new DmTypeReference(int.MaxValue, "/datum")), "identity");
+        Reject(original, new DmValue(new DmTypeReference(datumId, "/other")), "identity");
+    }));
+    tests.Add(($"istype bounds ancestry walks and host path comparisons before assignment: {artifact}", () => {
+        var json = JsonNode.Parse(File.ReadAllText(artifact))!;
+        var types = json["Types"]!.AsArray();
+        var parentId = TypeId(json, "/datum");
+        for (int i = 0; i < 256; i++) {
+            types.Add(new JsonObject { ["Path"] = $"/datum/check_{i}", ["Parent"] = parentId });
+            parentId = types.Count - 1;
+        }
+        var longPath = "/datum/" + new string('x', 1024);
+        var longId = types.Count;
+        types.Add(new JsonObject { ["Path"] = longPath, ["Parent"] = TypeId(json, "/datum") });
+        var runtime = new DmRuntime(CompiledProject.Parse(json.ToJsonString())) { InstructionBudget = 128 };
+        runtime.Boot();
+        runtime.InvokeGlobal("test_istype_allocate");
+        var original = runtime.GetGlobal("istype_result");
+        var datum = new DmValue(new DmTypeReference(TypeId(json, "/datum"), "/datum"));
+        var deep = new DmValue(new DmObject(parentId, "/datum/check_255"));
+        var longObject = new DmValue(new DmObject(longId, longPath));
+        var longTarget = new DmValue(new DmTypeReference(longId, longPath));
+        foreach (var (value, target) in new[] { (deep, datum), (longObject, datum), (DmValue.Null, longTarget) }) {
+            Throws(() => runtime.InvokeGlobal("test_istype_dynamic", value, target), "budget");
+            Check(ReferenceEquals(runtime.GetGlobal("istype_result").Value, original.Value),
+                "Exhausted type check replaced its destination.");
+        }
+        runtime.InvokeGlobal("test_istype_dynamic", original, datum);
+        Check(runtime.GetGlobal("istype_result").Value is 1f, "A new call did not reset the type-check work budget.");
+    }));
+}
+tests.Add(("IsTypeDirect validates the immediate target ID even for a null candidate", () => {
+    var json = JsonNode.Parse(File.ReadAllText(optimizedPath))!;
+    var proc = json["Procs"]!.AsArray().Single(p => p!["Name"]!.GetValue<string>() == "test_istype_literal")!;
+    var code = Convert.FromBase64String(proc["Bytecode"]!.GetValue<string>());
+    Check(code[3] == (byte)DreamProcOpcode.IsTypeDirect, "Expected the optimized literal target to use IsTypeDirect.");
+    Array.Fill(code, (byte)0xff, 4, sizeof(int)); // Invalid inline type ID, leaving the surrounding code intact.
+    proc["Bytecode"] = Convert.ToBase64String(code);
+    var runtime = new DmRuntime(CompiledProject.Parse(json.ToJsonString()));
+    runtime.Boot();
+    Throws(() => runtime.InvokeGlobal("test_istype_literal", DmValue.Null), "identity");
+    Check(runtime.GetGlobal("istype_result").IsNull, "An invalid direct type ID published a result.");
+}));
+
 tests.Add(("optimized list AppendNoPush keeps the preceding stack value", () => {
     // The pinned optimizer retains Append + Pop for the source fixture.
     var json = JsonNode.Parse(File.ReadAllText(optimizedPath))!;

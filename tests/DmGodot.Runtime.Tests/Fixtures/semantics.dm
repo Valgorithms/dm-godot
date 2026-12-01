@@ -1291,3 +1291,41 @@ var/proc_value_calls = 0
 
 /proc/test_proc_value_sort(list/items)
     proc_value_result = proc_value_short_sort(items, /proc/proc_value_cmp)
+
+var/list_len_result = "untouched"
+
+/datum/fixture_timer
+    var/list/bucket_list = list()
+    proc/PreInit()
+        bucket_list.len = 600
+
+/proc/test_timer_preinit()
+    var/datum/fixture_timer/timer = new
+    var/list/buckets = timer.bucket_list
+    timer.PreInit()
+    list_len_result = list(buckets, timer.bucket_list)
+
+/proc/test_list_len_set(list/target, value)
+    list_len_result = (target.len = value)
+
+/proc/test_list_len_discard(list/target, value)
+    target.len = value
+    list_len_result = target
+
+/proc/test_list_len_reserve(list/target, value, slots)
+    var/list/reserved[slots]
+    if(reserved.len == slots)
+        list_len_result = (target.len = value)
+
+/proc/test_list_len_churn(list/target, large, small)
+    target.len = large
+    target.len = small
+    list_len_result = (target.len = large)
+
+/proc/test_list_len_snapshot(list/target, list/seen, new_length)
+    var/slot
+    for(var/value in target)
+        seen[++slot] = value
+        if(slot == 1)
+            target.len = new_length
+    list_len_result = slot

@@ -147,8 +147,23 @@ revision and opcode hash are checked separately by the build tooling and loader.
 - Ordinary associative list literals preserve ordered entries, duplicate-key replacement,
   null-key positional entries, list/object key identity and numeric positional writes.
   Numeric list indices truncate toward zero; constructor writes may append exactly at
-  length+1, but gaps and zero indices fail. Numeric replacement preserves existing
-  associations, matching pinned upstream. This is not the distinct `alist` type.
+  length+1, but gaps and zero indices fail. Numeric index replacement preserves
+  existing associations in this runtime. Linux BYOND 516.1688 removes the old
+  key's association when its position is overwritten, even by the same key.
+- Assigning an integer to an ordinary list's `.len` resizes the list in
+  place. The current and requested lengths must both be between 0 and
+  100,000 inclusive. Aliases see the same list and the assignment
+  expression returns the supplied number. Growth preserves the prefix and
+  appends null entries. Shrinking a positional list removes its suffix.
+  Growing a list with associations preserves its mappings. Setting its length
+  to zero clears both entries and mappings. Partial shrinkage of a list with
+  associations raises a compatibility error before mutation.
+  Growth reserves list slots and work for filling them. Replacing a backing
+  array also charges for its size and copying the live entries. Shrinkage
+  charges for clearing removed slots, and clearing associations charges for
+  their backing storage. Shrinkage refunds no allocation budget. Fractional,
+  negative, nonnumeric and nonfinite lengths, and writes to strict `alist.len`,
+  remain unsupported.
 - `istype(value, type)` accepts a datum instance (including an atom) or null
   and a compiled type path in the `/datum` hierarchy. Exact and inherited
   matches return 1. Unrelated datum types and null return 0. Both the

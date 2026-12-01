@@ -1907,10 +1907,45 @@ public sealed partial class DmRuntime {
         return result;
     }
 
-    private void ChargeListAllocation(long count) {
+    private void ChargeListAllocation(long count, long work = 0) {
         if (count < 0 || count > _listAllocationRemaining)
             throw new CompatibilityException("List allocation budget exhausted.");
+        if (work != 0) ChargeWork(work, "list allocation");
         _listAllocationRemaining -= (int)count;
+    }
+
+    private void ResizeList(DmList list, DmValue value) {
+        if (value.Value is not float number || !float.IsFinite(number) || number != MathF.Truncate(number) ||
+            number < 0 || number > ListAllocationLimit)
+            throw new CompatibilityException($"list.len requires a whole number from 0 through {ListAllocationLimit}.");
+        var length = (int)number;
+        var values = list.Values;
+        var count = values.Count;
+        if (count > ListAllocationLimit)
+            throw new CompatibilityException("Existing list exceeds the supported resize limit.");
+        var associated = list.Associations.Count != 0;
+        // A prior positional replacement can leave associations without entries.
+        // An explicit zero must clear those even when the positional count is zero.
+        if (length == count && (length != 0 || !associated)) return;
+
+        if (length > count) {
+            var added = length - count;
+            var replace = length > values.Capacity;
+            // Reserve the exact replacement array (zeroing and copying) or the
+            // newly exposed slots in spare capacity. Regrowth is never free.
+            ChargeListAllocation(replace ? length : added, added + (replace ? (long)length + count : 0));
+            if (replace) values.Capacity = length;
+            for (var i = count; i < length; i++) values.Add(DmValue.Null);
+            return;
+        }
+
+        if (length != 0 && associated)
+            throw new CompatibilityException("Partial shrink of a list with associations is not implemented.");
+        // Clear both dictionary arrays, including slots left behind by deletions.
+        // A positional-only shrink has no dictionary work, even with spare capacity.
+        ChargeWork(count - length + (associated ? 2L * list.Associations.EnsureCapacity(0) : 0), "list length shrink");
+        if (associated) list.Associations.Clear();
+        values.RemoveRange(length, count - length);
     }
 
     private static int BoundedListInteger(float value) {
@@ -2184,6 +2219,10 @@ public sealed partial class DmRuntime {
         }
     }
     private void SetField(DmValue owner, string name, DmValue value) {
+        if (owner.Value is DmList list && name == "len") {
+            ResizeList(list, value);
+            return;
+        }
         if (owner.Value is DmAssocList) throw new CompatibilityException($"Mutation of alist.{name} is not implemented.");
         if (owner.Value is DmObject { IsNullspaceMovable: true } movable) {
             WriteNullspaceField(movable, name, value);

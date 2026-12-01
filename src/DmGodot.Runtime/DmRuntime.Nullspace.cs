@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+
 namespace DmGodot.Runtime;
 
 public sealed partial class DmRuntime {
@@ -92,13 +94,30 @@ public sealed partial class DmRuntime {
     private static bool IsScreenAppearanceField(DmObject instance, string name) =>
         instance.ScreenState is not null && name is ("name" or "icon" or "icon_state" or "screen_loc" or "layer" or "plane" or "mouse_opacity");
 
+    private const string ScreenCorner = @"(?:WEST|EAST)(?:[+-][0-9])?,(?:SOUTH|NORTH)(?:[+-][0-9])?";
+
+    // These are bounded storage forms. Client HUD layout is a separate operation.
+    [GeneratedRegex(@"\A(?:[A-Za-z0-9, ]{1,27}|" + ScreenCorner + " to " + ScreenCorner + @")\z", RegexOptions.CultureInvariant)]
+    private static partial Regex ScreenLocationPattern();
+
     private DmValue ScreenAppearanceValue(DmObject instance, string name, DmValue value) {
         switch (name) {
             case "icon":
                 if (value.IsNull) return DmValue.Null;
                 if (value.Value is DmResource resource) return new(ResolveMapIcon(resource.Path));
                 break;
-            case "name": case "icon_state": case "screen_loc":
+            case "screen_loc":
+                if (value.IsNull) return DmValue.Null;
+                if (value.Value is string location) {
+                    if (location.Length > 32) throw new CompatibilityException("Unsupported null-location screen object.screen_loc length.");
+                    ChargeNullspaceWork(location.Length);
+                    if (location.Length == 0) return DmValue.Null;
+                    if (location[0] == ' ' || location[^1] == ' ' || !ScreenLocationPattern().IsMatch(location))
+                        throw new CompatibilityException("Unsupported null-location screen object.screen_loc text.");
+                    return value;
+                }
+                break;
+            case "name": case "icon_state":
                 if (value.IsNull) {
                     // A null declaration can derive a type-based name in BYOND.
                     // Only a text prototype distinguishes a later assignment of null.
@@ -111,13 +130,11 @@ public sealed partial class DmRuntime {
                     var limit = name == "icon_state" ? 15 : 27;
                     if (text.Length > limit || (name != "name" && (text.StartsWith(' ') || text.EndsWith(' '))))
                         throw new CompatibilityException($"Unsupported null-location screen object.{name} text length or padding.");
-                    var punctuation = name switch { "icon_state" => '-', "screen_loc" => ',', _ => ' ' };
                     ChargeNullspaceWork(text.Length);
                     foreach (var ch in text)
-                        if (!char.IsAsciiLetterOrDigit(ch) && ch != ' ' && ch != punctuation)
+                        if (!char.IsAsciiLetterOrDigit(ch) && ch != ' ' && !(name == "icon_state" && ch == '-'))
                             throw new CompatibilityException($"Unsupported character in null-location screen object.{name}.");
-                    // BYOND clears an empty screen_loc but retains an empty name or icon_state.
-                    return name == "screen_loc" && text.Length == 0 ? DmValue.Null : value;
+                    return value;
                 }
                 break;
             case "mouse_opacity":

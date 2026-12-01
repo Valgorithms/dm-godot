@@ -252,8 +252,15 @@ revision and opcode hash are checked separately by the build tooling and loader.
   project's resource inventory. Reading a non-null default also checks the
   inventory. The supported text subset accepts ASCII letters, digits and
   interior spaces. `icon_state` also accepts hyphens and has a 15-character
-  limit. `screen_loc` also accepts commas and has a 27-character limit.
-  Both accept null. Empty text clears `screen_loc` and stays empty in `icon_state`.
+  limit. `screen_loc` also accepts commas in ordinary text up to 27 characters.
+  It additionally accepts rectangles of the form `X,Y to X,Y`. In this form
+  each X is `WEST` or `EAST`, and each Y is `SOUTH` or `NORTH`. Each anchor
+  can carry a plus or minus sign followed by one ASCII digit. The longest
+  such rectangle is 32 characters, as in `WEST+2,SOUTH+2 to WEST+4,NORTH-2`.
+  Reading the field returns the original string. These bounds describe the
+  runtime's supported text subset. Pinned BYOND 516.1688 also retains text
+  with malformed coordinates on field reads. Client layout is a separate step.
+  Both fields accept null. Empty text clears `screen_loc` and stays empty in `icon_state`.
   Screen `name` accepts up to 27 ASCII letters, digits and spaces, preserving
   padding and empty text. An instance whose type declares a textual name can
   also be given a null name. BYOND can derive a default name from the type

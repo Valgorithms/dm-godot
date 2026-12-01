@@ -852,3 +852,113 @@ var/list/deferred_capture
 
 /proc/test_registry_find_call(list/target, item)
     registry_result = target.Find(item)
+
+var/datum/offmap_hud/fixture_hud
+var/mob/nullspace_probe/hud_mob
+var/obj/screen/last_screen
+var/screen_mode
+
+/obj/screen
+    layer = 20
+    plane = 15
+    var/list/marker = list("screen initial")
+    var/list/init_seen
+    var/list/new_seen
+    var/mob/parentmob
+    New(new_name, new_screen_loc, mob/new_parentmob, new_icon, new_state)
+        parentmob = new_parentmob
+        new_seen = list(src, loc, x, y, z, (src in world), (src in world.contents), opacity, marker[1], new_name, new_screen_loc, parentmob, new_icon, new_state)
+        last_screen = src
+        world << "screen New"
+        if(screen_mode == "spawn")
+            spawn(10)
+                world << "screen callback"
+        if(screen_mode == "nested")
+            new /datum/storage_only
+        if(screen_mode == "sleep")
+            sleep(1)
+        if(screen_mode == "fault")
+            test_world_tick_usage()
+        if(screen_mode == "spin")
+            test_dispatch_spin()
+        if(screen_mode == "super")
+            ..()
+
+/obj/screen/proc/observe_screen_initializer()
+    init_seen = list(src, loc, x, y, z, (src in world), (src in world.contents), opacity, marker)
+    marker = list("screen initial")
+
+/obj/screen/unverified_child
+
+/datum/offmap_hud
+    var/obj/screen/first
+    var/obj/screen/second
+    var/obj/screen/first_alias
+    New()
+        first = new /obj/screen()
+        first_alias = last_screen
+        world << "first returned"
+        second = new /obj/screen(null)
+        first.marker[1] = "first edit"
+        world << "second returned"
+
+/proc/test_screen_globals()
+    fixture_hud = new
+    hud_mob = new
+
+/proc/test_screen_appearance()
+    fixture_hud.first.icon = 'icons/sign.dmi'
+    fixture_hud.first.screen_loc = "WEST,SOUTH to EAST,NORTH"
+    fixture_hud.first.icon_state = "druggy"
+    fixture_hud.first.layer = 17
+    fixture_hud.first.plane = 15
+    fixture_hud.first.mouse_opacity = 0
+
+/proc/test_screen_hud_startup()
+    test_screen_globals()
+    test_screen_appearance()
+
+/proc/test_screen_view(obj/screen/subject)
+    after_screen_new = list(subject.icon, subject.screen_loc, subject.icon_state, subject.layer, subject.plane, subject.mouse_opacity)
+
+/proc/test_screen_set_icon(obj/screen/subject, value)
+    subject.icon = value
+
+/proc/test_screen_appearance_field(obj/screen/subject, field, value)
+    if(field == "icon_state")
+        subject.icon_state = value
+    if(field == "screen_loc")
+        subject.screen_loc = value
+    if(field == "layer")
+        subject.layer = value
+    if(field == "plane")
+        subject.plane = value
+    if(field == "mouse_opacity")
+        subject.mouse_opacity = value
+
+/proc/test_screen_loc_write()
+    fixture_hud.first.loc = hud_mob
+
+/proc/test_screen_place()
+    var/obj/screen/other = new
+    new /obj/screen(other)
+
+/proc/test_screen_extra_arg()
+    new /obj/screen(null, null)
+
+/proc/test_screen_subtype()
+    new /obj/screen/unverified_child
+
+var/list/after_screen_new
+
+/proc/test_screen_after(obj/screen/subject)
+    after_screen_new = list(subject, subject.loc, subject.x, subject.y, subject.z, (subject in world), (subject in world.contents), subject.opacity, subject.marker[1])
+
+/proc/test_screen_set_opacity(obj/screen/subject, value)
+    subject.opacity = value
+
+/proc/test_screen_one()
+    last_screen = new /obj/screen()
+
+/proc/test_screen_as_mob(mob/subject)
+    after_screen_new = list(subject.client, (subject in world), (subject in world.contents))

@@ -310,6 +310,13 @@ revision and opcode hash are checked separately by the build tooling and loader.
   spawn depth guards prevent recursive programs from exhausting the host stack.
 - Supports basic arithmetic, comparisons, local/global assignment, ordinary
   list construction/indexing, simple value interpolation, and world output.
+- For a declared procedure local containing a finite number or null, `i++`
+  and `++i` add one using DM's single-precision arithmetic. Postfix returns
+  the original value, including null. Prefix returns the stored value. Both
+  store 1 when the local starts null. At 16,777,216, adding one rounds back
+  to the same number. Every increment and loop back-edge still uses the
+  active dispatch budget. Other operand types and reference kinds raise a
+  compatibility error.
 - Validates opcode-table version, known opcodes, operand lengths, type cycles,
   jump boundaries, and required nested JSON collections, including explicit nulls. Unsupported executed operations include original DM
   file/line and byte offset in `CompatibilityException`.

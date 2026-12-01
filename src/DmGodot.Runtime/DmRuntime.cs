@@ -1107,6 +1107,8 @@ public sealed partial class DmRuntime {
     }
     private void BeginConstruction(Fiber fiber, Frame caller, int typeId, byte mode, int count, DmTypeReference? dynamicType = null) {
         if (typeId < 0 || typeId >= Data.Types.Length) throw new CompatibilityException("Invalid construction type ID.");
+        if (fiber.ScreenTimer != ScreenTimerPhase.None)
+            throw new CompatibilityException("Object construction during a screen timer callback is not implemented.");
         if (fiber.ConstructingNullspaceMovable)
             throw new CompatibilityException("Nested object construction during null-location movable construction is not implemented.");
         var isScreen = Project.NullspaceScreenTypeId >= 0 && Data.Types[typeId].HasScreenAncestor;
@@ -1229,13 +1231,13 @@ public sealed partial class DmRuntime {
                             frame.Push(MatchesAtomPredicate(global.Name, frame.Pop()) ? 1 : 0);
                             break;
                         }
-                        var args = Arguments(frame, fiber.ConstructingNullspaceMovable);
+                        var args = Arguments(frame, fiber.BoundedMovableCalls);
                         Procedure? proc; DmObject? src = frame.Src;
                         switch (reference.Kind) {
                             case 2: proc = frame.Proc; break;
-                            case 6: proc = SuperProc(frame.Proc, fiber.ConstructingNullspaceMovable); break;
+                            case 6: proc = SuperProc(frame.Proc, fiber.BoundedMovableCalls); break;
                             case 11: proc = Data.Procs[reference.Value]; src = null; break;
-                            case 14: proc = src is not null ? ResolveProc(src.TypeId, Project.String(reference.Value), fiber.ConstructingNullspaceMovable) : null; break;
+                            case 14: proc = src is not null ? ResolveProc(src.TypeId, Project.String(reference.Value), fiber.BoundedMovableCalls) : null; break;
                             default: throw new CompatibilityException($"Call reference kind {reference.Kind} is not implemented.");
                         }
                         if (proc is null) {
@@ -1256,9 +1258,10 @@ public sealed partial class DmRuntime {
                         } else if (proc.OwningTypeId == 0 && proc.Name == "splittext" && proc.Bytecode is not { Length: > 0 }) {
                             frame.Push(new DmValue(SplitText(args)));
                         } else {
-                            if (!fiber.ConstructingNullspaceMovable && proc.Bytecode is not { Length: > 0 } && !CanExecuteEmpty(proc, src))
+                            if (!fiber.BoundedMovableCalls && proc.Bytecode is not { Length: > 0 } && !CanExecuteEmpty(proc, src))
                                 throw new CompatibilityException($"Native proc '{proc.Name}' is not implemented.");
-                            PushCall(fiber, proc, src, args, frame.Usr, movableNew: frame.MovableNew && reference.Kind == 6);
+                            PushCall(fiber, proc, src, args, frame.Usr, movableNew: frame.MovableNew && reference.Kind == 6,
+                                implicitSrc: reference.Kind == 14);
                         }
                         break;
                     }
@@ -1282,12 +1285,12 @@ public sealed partial class DmRuntime {
                                 break;
                             }
                         }
-                        var args = Arguments(frame, mode, count, fiber.ConstructingNullspaceMovable);
+                        var args = Arguments(frame, mode, count, fiber.BoundedMovableCalls);
                         if (frame.Pop().Value is not DmObject instance)
                             throw new CompatibilityException($"Cannot call method '{name}' on a null or non-object receiver.");
-                        var proc = ResolveProc(instance.TypeId, name, fiber.ConstructingNullspaceMovable)
+                        var proc = ResolveProc(instance.TypeId, name, fiber.BoundedMovableCalls)
                             ?? throw new CompatibilityException($"Type {instance.TypePath} has no procedure '{name}'.");
-                        if (!fiber.ConstructingNullspaceMovable && proc.Bytecode is not { Length: > 0 } && !CanExecuteEmpty(proc, instance))
+                        if (!fiber.BoundedMovableCalls && proc.Bytecode is not { Length: > 0 } && !CanExecuteEmpty(proc, instance))
                             throw new CompatibilityException($"Native proc '{proc.Name}' is not implemented.");
                         PushCall(fiber, proc, instance, args, frame.Usr);
                         break;
@@ -1347,14 +1350,18 @@ public sealed partial class DmRuntime {
                     case DreamProcOpcode.Spawn: {
                         var jump = frame.Reader.Int(); var delay = frame.Pop().Number;
                         if (!float.IsFinite(delay)) throw new CompatibilityException("Non-finite spawn delay.");
-                        if (fiber.ConstructingNullspaceMovable) ReserveMobSpawn(frame, delay, jump);
+                        var due = fiber.BoundedMovableCalls ? ReserveMovableSpawn(frame, delay, jump) : Time + delay;
                         var spawned = new Fiber(frame.Clone());
+                        if (frame.CanQueueScreenTimer) {
+                            frame.CanQueueScreenTimer = false;
+                            spawned.ScreenTimer = ScreenTimerPhase.Callback;
+                        }
                         frame.Reader.Position = jump;
                         if (delay < 0) {
                             if (_immediateSpawnDepth >= 128) throw new CompatibilityException("Immediate spawn depth limit exceeded.");
                             fiber.ImmediateChild = spawned;
                             fiber.ImmediateSpawnOffset = offset;
-                        } else Enqueue(spawned, Time + delay);
+                        } else Enqueue(spawned, due);
                         break;
                     }
                     case DreamProcOpcode.Jump: frame.Reader.Position = frame.Reader.Int(); break;
@@ -2187,6 +2194,7 @@ public sealed partial class DmRuntime {
     }
     // set waitfor=0 only detaches once execution actually yields, preserving synchronous work before sleep.
     private bool Suspend(Fiber fiber, double delay) {
+        if (fiber.ScreenTimer != ScreenTimerPhase.None) throw new CompatibilityException("Yielding during a screen timer callback is not implemented.");
         if (fiber.ConstructingNullspaceMovable) throw new CompatibilityException("Yielding during null-location movable construction is not implemented.");
         var split = fiber.Frames.FindLastIndex(f => f.Construction is null && (f.Proc.Attributes & 32) != 0);
         if (split > 0) {
@@ -2202,8 +2210,12 @@ public sealed partial class DmRuntime {
     }
     private CompatibilityException Fault(Frame frame, int offset, string detail, Exception? inner = null) => new($"{detail} at {Project.Location(frame.Proc, offset)}", inner);
 
+    private enum ScreenTimerPhase { None, Callback, HandedOff }
+
     private sealed class Fiber {
         public bool ConstructingNullspaceMovable;
+        public ScreenTimerPhase ScreenTimer;
+        public bool BoundedMovableCalls => ConstructingNullspaceMovable || ScreenTimer != ScreenTimerPhase.None;
         public Fiber? ImmediateChild;
         public int ImmediateSpawnOffset;
         public List<Frame> Frames { get; } = [];
@@ -2229,6 +2241,7 @@ public sealed partial class DmRuntime {
         // Set on the owned movable's New frame and its super calls. Spawned copies
         // and ordinary helper calls do not inherit constructor privileges.
         public bool MovableNew;
+        public bool CanQueueScreenTimer;
         public Construction? Construction;
         public Procedure Proc { get; }
         public ByteReader Reader { get; }

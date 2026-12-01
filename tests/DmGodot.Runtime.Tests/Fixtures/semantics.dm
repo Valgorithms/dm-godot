@@ -1079,3 +1079,88 @@ var/mask_kind = /obj/screen/fixture_mask
 
 /proc/test_mask_set_name(obj/screen/subject, value)
     subject.name = value
+
+var/obj/screen/fixture_update/update_first
+var/obj/screen/fixture_update/update_second
+var/update_label
+var/update_rounds = 2
+var/second_update_rounds = 1
+var/update_delay = 0.2
+var/second_update_delay = 0.2
+var/update_mode
+var/list/update_capture
+
+/obj/screen/fixture_update
+    var/list/shared = list("initial")
+    New()
+        ..()
+        if(update_mode == "foreign")
+            if(update_label == "B")
+                update_first.schedule_update("foreign", 1)
+            return
+        if(update_mode == "global")
+            global_update(src)
+            return
+        if(update_mode == "nested helper")
+            indirect_update()
+            return
+        schedule_update(update_label, update_rounds)
+        world << "New returned [update_label]"
+
+    proc/indirect_update()
+        schedule_update("indirect", 1)
+
+    proc/schedule_update(label, rounds)
+        if(update_mode == "sleep")
+            sleep(1)
+        if(update_mode == "nested object")
+            new /datum/storage_only
+        var/local = "captured"
+        var/list/alias = shared
+        . = "frame result"
+        spawn(update_delay)
+            update_capture = list(src, usr, label, rounds, local, alias, alias[1], ., world.time)
+            world << "wake [label] [rounds]"
+            if(rounds > 1)
+                if(update_mode == "callback fanout")
+                    schedule_update("allowed", 1)
+                    schedule_update("extra", 1)
+                else if(update_mode == "callback sleep")
+                    detached_update()
+                else if(update_mode == "callback nested")
+                    new /datum/storage_only
+                else if(update_mode == "callback global")
+                    global_update(src)
+                else if(update_mode == "callback foreign")
+                    update_second.schedule_update("other receiver", 1)
+                else
+                    schedule_update(label, rounds - 1)
+        local = "edited binding"
+        alias[1] = "shared edit"
+        rounds = "edited count"
+        label = "edited argument"
+        . = "later result"
+
+    proc/detached_update()
+        set waitfor = FALSE
+        sleep(1)
+
+/proc/test_update_one()
+    update_label = "A"
+    update_first = new /obj/screen/fixture_update()
+
+/proc/global_update(obj/screen/fixture_update/subject)
+    subject.schedule_update("global", 1)
+
+/proc/test_update_screens()
+    update_label = "A"
+    update_first = new /obj/screen/fixture_update()
+    update_label = "B"
+    update_rounds = second_update_rounds
+    update_delay = second_update_delay
+    update_second = new /obj/screen/fixture_update(null)
+    world << "caller returned"
+
+/proc/test_update_screen_fault()
+    test_update_screens()
+    test_world_tick_usage()

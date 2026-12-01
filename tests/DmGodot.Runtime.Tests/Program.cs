@@ -5493,6 +5493,152 @@ foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
     }));
 }
 
+foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
+    const string updateType = "/obj/screen/fixture_update";
+    CompiledProject UpdateProject(string global = "test_update_screens", string? mode = null, float? delay = null,
+        float? otherDelay = null, int? rounds = null, Action<JsonNode>? configure = null) =>
+        StartupProject(artifact, globalInitializer: global, worldInitializer: "test_dispatch_world", configure: json => {
+            var names = json["Globals"]!["Names"]!.AsArray().Select(node => node!.GetValue<string>()).ToList();
+            var values = json["Globals"]!["Globals"]!;
+            if (mode is not null) values[names.IndexOf("update_mode").ToString()] = mode;
+            if (delay.HasValue) values[names.IndexOf("update_delay").ToString()] = delay.Value;
+            if (otherDelay.HasValue) values[names.IndexOf("second_update_delay").ToString()] = otherDelay.Value;
+            if (rounds.HasValue) values[names.IndexOf("update_rounds").ToString()] = rounds.Value;
+            configure?.Invoke(json);
+        });
+
+    tests.Add(($"constructor helpers defer two screens in order and requeue on later ticks: {artifact}", () => {
+        foreach (var (delay, other, split) in new[] { (0.2f, 0.2f, true), (1f, 0.2f, false) }) {
+            using var phase = new DmStartupSession(UpdateProject(delay: delay, otherDelay: other));
+            Check(phase.Advance() is null && phase.PendingThreads == 2 && phase.LogCount == 5,
+                "A screen callback ran before its owned globals completed.");
+            var world = phase.Advance() ?? throw new Exception("Completed screen update startup did not publish.");
+            var prefix = new[] { "screen New", "New returned A", "screen New", "New returned B", "caller returned", "world-started" };
+            Check(world.Logs.Select(log => log.Text).SequenceEqual(prefix) && world.Logs.All(log => log.Time == 0),
+                "A screen helper interrupted its constructor, caller, or world.New.");
+            void Snapshot(string variable, string label, int remaining, float time) {
+                var obj = (DmObject)world.GetGlobal(variable).Value!;
+                var captured = (DmList)world.GetGlobal("update_capture").Value!;
+                Check(captured.Values.SequenceEqual(new DmValue[] { new(obj), DmValue.Null, label, remaining, "captured",
+                    obj.Variables["shared"], "shared edit", "frame result", time }), "Resumed helper lost copied bindings or aliased state.");
+            }
+            if (split) {
+                world.AdvanceBy(0.75);
+                Check(world.GetGlobal("update_capture").IsNull && world.PendingThreads == 2, "Fractional spawn ran before the next tick.");
+                world.AdvanceBy(0.25);
+                Check(world.PendingThreads == 1 && world.Logs.Skip(prefix.Length).SequenceEqual(new[] {
+                    new RuntimeLog(1, "wake A 2"), new RuntimeLog(1, "wake B 1")
+                }), "Equal-tick callbacks missed FIFO order.");
+                Snapshot("update_second", "B", 1, 1);
+                world.AdvanceBy(0.75);
+                Check(world.PendingThreads == 1 && world.Logs[^1].Time == 1, "A recursive callback lost its tick boundary.");
+                world.AdvanceBy(0.25);
+            } else world.AdvanceBy(2);
+            Check(world.PendingThreads == 0 && world.Logs.Skip(prefix.Length).SequenceEqual(new[] {
+                new RuntimeLog(1, "wake A 2"), new RuntimeLog(1, "wake B 1"), new RuntimeLog(2, "wake A 1")
+            }), "Advancing over two ticks changed callback order, timing, or count.");
+            Snapshot("update_first", "A", 1, 2);
+        }
+    }));
+
+    tests.Add(($"screen helper authorization stays on the constructing screen and direct implicit call: {artifact}", () => {
+        foreach (var mode in new[] { "foreign", "global", "nested helper", "sleep", "nested object" }) {
+            using var phase = new DmStartupSession(UpdateProject(mode: mode));
+            Throws(() => phase.Advance(), mode switch { "sleep" => "yield", "nested object" => "Nested object", _ => "spawn" });
+            Check(phase.PendingThreads == 0, "Ineligible helper enqueued a child.");
+            StartupError<InvalidOperationException>(() => phase.Advance());
+        }
+        foreach (var delay in new[] { -1f, 0f, 1.5f }) {
+            using var phase = new DmStartupSession(UpdateProject(delay: delay));
+            Throws(() => phase.Advance(), "spawn");
+            Check(phase.PendingThreads == 0, "An unsupported screen delay queued a child.");
+        }
+        using var otherRate = new DmStartupSession(UpdateProject(configure: json => {
+            var vars = json["Types"]![TypeId(json, "/world")]!["Variables"]!;
+            vars["tick_lag"] = 0.5f;
+            vars["fps"] = 20;
+        }));
+        Throws(() => otherRate.Advance(), "ten ticks per second");
+        Check(otherRate.PendingThreads == 0, "A helper under an unsupported tick rate left a callback.");
+        using var initializer = new DmStartupSession(UpdateProject(configure: json => {
+            var type = json["Types"]![TypeId(json, "/obj/screen")]!;
+            var procs = json["Procs"]!.AsArray();
+            var init = procs[type["InitProc"]!.GetValue<int>()]!;
+            var helper = procs.Single(proc => proc!["OwningTypeId"]?.GetValue<int>() == TypeId(json, updateType) &&
+                proc["Name"]!.GetValue<string>() == "indirect_update")!;
+            foreach (var key in new[] { "Bytecode", "SourceInfo", "MaxStackSize" }) init[key] = helper[key]!.DeepClone();
+        }));
+        Throws(() => initializer.Advance(), "spawn");
+        Check(initializer.PendingThreads == 0 && initializer.LogCount == 0, "An initializer obtained constructor spawn privileges.");
+    }));
+
+    tests.Add(($"screen callback restrictions survive publication and a failed second handoff preserves the first: {artifact}", () => {
+        foreach (var mode in new[] { "callback fanout", "callback sleep", "callback nested", "callback global", "callback foreign" }) {
+            var foreign = mode == "callback foreign";
+            using var phase = new DmStartupSession(UpdateProject(global: foreign ? "test_update_screens" : "test_update_one", mode: mode));
+            Check(phase.Advance() is null, "Screen callback escaped global initialization.");
+            var world = phase.Advance() ?? throw new Exception("Tagged callback startup did not publish.");
+            var error = StartupError<CompatibilityException>(() => world.AdvanceBy(1));
+            Check(error.Message.Contains("screen", StringComparison.OrdinalIgnoreCase) &&
+                world.Logs[^1] == new RuntimeLog(1, "wake A 2"), "Unexpected callback failure: " + error.Message);
+            Check(world.PendingThreads == (mode == "callback fanout" || foreign ? 1 : 0),
+                "A denied callback queued extra work or erased previously admitted siblings.");
+            if (mode == "callback fanout") {
+                world.AdvanceBy(1);
+                Check(world.PendingThreads == 0 && world.Logs[^1] == new RuntimeLog(2, "wake allowed 1"),
+                    "The original successor was lost or the denied successor ran.");
+            }
+        }
+    }));
+
+    tests.Add(($"screen helper work is reserved before capture and repeated callbacks retain the advance budget: {artifact}", () => {
+        var heavy = UpdateProject(global: "test_update_one", configure: json => {
+            var helper = json["Procs"]!.AsArray().Single(proc => proc!["Name"]!.GetValue<string>() == "schedule_update" &&
+                proc["OwningTypeId"]?.GetValue<int>() == TypeId(json, updateType))!;
+            helper["MaxVariableId"] = 38_000;
+        });
+        using var denied = new DmStartupSession(heavy);
+        Throws(() => denied.Advance(), "budget exhausted");
+        Check(denied.PendingThreads == 0 && denied.LogCount == 1, "Unfunded helper capture left a queued frame.");
+        using var funded = new DmStartupSession(heavy, null, null, default, null, DmGlobalInitializationProfile.Extended);
+        Check(funded.Advance() is null && funded.PendingThreads == 1, "The extended profile failed to reserve an initial capture.");
+        var fundedWorld = funded.Advance() ?? throw new Exception("Bounded helper capture did not publish.");
+        Throws(() => fundedWorld.AdvanceBy(1), "budget exhausted");
+        Check(fundedWorld.PendingThreads == 0 && fundedWorld.Logs[^1] == new RuntimeLog(1, "wake A 2"),
+            "The published helper queued its unfunded successor.");
+
+        using var recurring = new DmStartupSession(UpdateProject(global: "test_update_one", rounds: 20000));
+        Check(recurring.Advance() is null, "Recurring callback ran in global initialization.");
+        var active = recurring.Advance() ?? throw new Exception("Recurring startup failed.");
+        Throws(() => active.AdvanceBy(20000), "budget exhausted");
+        Check(active.Time > 0 && active.Time < 20000 && active.PendingThreads <= 1 && active.Logs.Count < 1000,
+            "Recurrence escaped the per-advance work or single-successor bound.");
+    }));
+
+    tests.Add(($"startup cancellation or fault discards already queued screen updates: {artifact}", () => {
+        using var failure = new DmStartupSession(UpdateProject("test_update_screen_fault"));
+        Throws(() => failure.Advance(), "world.tick_usage");
+        Check(failure.PendingThreads == 2 && failure.LogCount == 5, "Fixture did not fail between enqueue and publication.");
+        StartupError<InvalidOperationException>(() => failure.Advance());
+
+        var project = UpdateProject();
+        using var token = new CancellationTokenSource();
+        using var cancelled = new DmStartupSession(project, cancellationToken: token.Token);
+        for (var i = 0; cancelled.PendingThreads == 0; i++)
+            Check(i < 1000 && !cancelled.AdvanceGlobals(1), "No stepped startup prefix reached the helper enqueue.");
+        token.Cancel();
+        StartupError<OperationCanceledException>(() => cancelled.Advance());
+        StartupError<InvalidOperationException>(() => cancelled.Advance());
+        Check(cancelled.PendingThreads == 1 && cancelled.LogCount == 1, "Cancellation resumed the helper or its constructor.");
+        using var fresh = new DmStartupSession(project);
+        Check(fresh.Advance() is null && fresh.PendingThreads == 2, "A failed or cancelled screen queue escaped to another session.");
+        var world = fresh.Advance() ?? throw new Exception("Fresh runtime failed to publish.");
+        world.AdvanceBy(2);
+        Check(world.PendingThreads == 0 && world.Logs.Count(log => log.Text.StartsWith("wake ", StringComparison.Ordinal)) == 3,
+            "New runtime ran callbacks from a discarded world.");
+    }));
+}
+
 var failed = 0;
 foreach (var (name, run) in tests) {
     try { run(); Console.WriteLine($"PASS {name}"); }

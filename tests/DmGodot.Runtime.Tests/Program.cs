@@ -4534,6 +4534,30 @@ foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
         Check(ReferenceEquals(other.GetGlobal("offmap_membership_result").Value, lastResult.Value),
             "A rejected membership test assigned a result.");
     }));
+    tests.Add(($"synthetic initializer observes registered null-location mob before New: {artifact}", () => {
+        var project = StartupProject(artifact, globalInitializer: "test_offmap_one_opaque_mob", worldInitializer: "test_dispatch_world",
+            configure: json => {
+                // DreamMaker rejects src in a declared variable initializer. Instrument the compiler-owned
+                // slot with a same-owner DM method that observes src, then initializes the ordinary marker.
+                var owner = TypeId(json, "/mob/nullspace_probe");
+                var procs = json["Procs"]!.AsArray();
+                var initializer = procs[json["Types"]![owner]!["InitProc"]!.GetValue<int>()]!;
+                var witness = procs.Single(p => p!["Name"]!.GetValue<string>() == "observe_offmap_initializer" &&
+                    p["OwningTypeId"]!.GetValue<int>() == owner)!;
+                foreach (var field in new[] { "Bytecode", "SourceInfo", "MaxStackSize" })
+                    initializer[field] = witness[field]!.DeepClone();
+            });
+        using var session = new DmStartupSession(project);
+        Check(session.Advance() is null, "Global initialization published a partial mob.");
+        var runtime = session.Advance() ?? throw new Exception("Successful startup lost its world.");
+        var mob = (DmObject)runtime.GetGlobal("first_offmap_mob").Value!;
+        var observed = (DmList)runtime.GetGlobal("offmap_initializer_observation").Value!;
+        Check(observed.Values.Count == 9 && ReferenceEquals(observed.Values[0].Value, mob) &&
+            observed.Values.Skip(1).SequenceEqual(new DmValue[] { 1, 1, 1, DmValue.Null, 0, 0, 0, DmValue.Null }),
+            "Initializer did not observe the returned mob with inherited opacity, membership, null loc and zero coordinates before marker assignment.");
+        Check(runtime.Logs[0].Text == "child 1 0 0 0 1 1 1 0",
+            "New did not observe the marker written by the instrumented initializer.");
+    }));
     tests.Add(($"null-location construction faults and exhaustion close the owned startup session: {artifact}", () => {
         foreach (var (proc, diagnostic, logs) in new[] {
             ("test_offmap_abort", "world.tick_usage", 3),

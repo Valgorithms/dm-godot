@@ -745,3 +745,13 @@ var/list/offmap_membership_result
 
 /proc/test_offmap_write_const(target)
     target:stable = 12
+
+var/list/offmap_initializer_observation
+
+/proc/test_offmap_one_opaque_mob()
+    first_offmap_mob = new /mob/nullspace_probe/opaque/child(null)
+
+// The test installs this compiled body in nullspace_probe's initializer slot.
+/mob/nullspace_probe/proc/observe_offmap_initializer()
+    offmap_initializer_observation = list(src, opacity, (src in world), (src in world.contents), loc, x, y, z, marker)
+    marker = list(0)

@@ -1300,8 +1300,20 @@ public sealed partial class DmRuntime {
                     case DreamProcOpcode.Append: case DreamProcOpcode.AppendNoPush: {
                         var reference = frame.Reader.Reference();
                         if (reference.Kind is 7 or 12) throw new CompatibilityException("Compound indexed/field assignment is not implemented.");
-                        var right = frame.Pop(); var value = Add(Get(frame, reference), right); Set(frame, reference, value);
-                        if (opcode == DreamProcOpcode.Append) frame.Push(value); break;
+                        var right = frame.Pop();
+                        var value = Get(frame, reference);
+                        if (value.Value is DmList list) {
+                            if (reference.Kind is not (8 or 9 or 10))
+                                throw new CompatibilityException("List append requires an argument, local or global variable.");
+                            AppendObject(list, right);
+                        } else {
+                            if (value.Value is DmAssocList)
+                                throw new CompatibilityException("Strict associative list append is not implemented.");
+                            value = Add(value, right);
+                            Set(frame, reference, value);
+                        }
+                        if (opcode == DreamProcOpcode.Append) frame.Push(value);
+                        break;
                     }
                     case DreamProcOpcode.FormatString: {
                         var format = Project.String(frame.Reader.Int()); var values = frame.PopMany(frame.Reader.Int()); var result = new StringBuilder(); var index = 0;
@@ -1451,6 +1463,44 @@ public sealed partial class DmRuntime {
         // Only unfiltered key iteration is supported. Associative enumeration is
         // still rejected, so no association-value snapshot is exposed here.
         return new ListSnapshot(list?.Values.ToArray() ?? []);
+    }
+
+    private void AppendObject(DmList list, DmValue item) {
+        void ChargeWork(long cost) {
+            _startupCancellation.ThrowIfCancellationRequested();
+            if (cost > _budget) throw new CompatibilityException("Instruction budget exhausted during list append.");
+            _budget -= (int)cost;
+        }
+        if (item.Value is not DmObject obj || (uint)obj.TypeId >= (uint)Data.Types.Length)
+            throw new CompatibilityException("List append requires a single datum object.");
+        var path = Data.Types[obj.TypeId].Path;
+        if (!ReferenceEquals(path, obj.TypePath)) {
+            if (path.Length == obj.TypePath?.Length) ChargeWork(path.Length);
+            if (path != obj.TypePath) throw new CompatibilityException("List append has inconsistent object type identity.");
+        }
+        // Host arguments can wrap a native type in an ordinary DmObject.
+        // A list RHS has different semantics and cannot be treated as one datum.
+        for (int id = obj.TypeId; ; ) {
+            ChargeWork(1);
+            var type = Data.Types[id];
+            if (type.Path == "/datum") break;
+            if (type.Path is "/list" or "/alist" || type.Parent is not int parent)
+                throw new CompatibilityException("List append requires a single datum object.");
+            id = parent;
+        }
+
+        var values = list.Values;
+        var capacity = values.Capacity;
+        long work = 1; // Store the new reference.
+        if (values.Count == capacity) {
+            if (capacity >= Array.MaxLength) throw new CompatibilityException("List append exceeds maximum array length.");
+            capacity = (int)Math.Min(Array.MaxLength, Math.Max(4L, 2L * capacity));
+            work += (long)capacity + values.Count; // Zero the new backing array and copy live slots.
+        }
+        ChargeWork(work);
+        ChargeListAllocation(1);
+        if (capacity != values.Capacity) values.Capacity = capacity;
+        values.Add(item);
     }
 
     private DmValue Subtract(DmValue left, DmValue right) {

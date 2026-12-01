@@ -808,3 +808,47 @@ var/list/deferred_capture
 /proc/test_offmap_deferred_helper()
     offmap_failure = "helper"
     test_offmap_deferred_startup()
+
+/datum/registry_member/temporary
+    var/registered_before_return
+    New()
+        ..()
+        registered_before_return = registry[registry.len] == src
+        registry -= src
+
+/datum/registry_member/proc/Remove(item)
+    return 17
+
+/proc/test_registry_temporary(list/source)
+    registry = source
+    registry_alias = registry
+    registry_member = new /datum/registry_member/temporary
+
+/proc/test_registry_remove_argument(target, item)
+    registry_result = (target -= item)
+
+/proc/test_registry_remove_local(target, item)
+    var/list/local_registry = target
+    local_registry -= item
+    registry_result = local_registry
+
+/proc/test_registry_remove_index(list/holder, item)
+    holder[1] -= item
+
+/proc/test_registry_remove_field(datum/cache_parent/holder, item)
+    holder.items -= item
+
+/proc/test_registry_remove_call(list/target, item)
+    registry_result = target.Remove(item)
+
+/proc/test_registry_remove_pair(list/target, item)
+    registry_result = target.Remove(item, item)
+
+/proc/test_registry_remove_named(list/target, item)
+    registry_result = target.Remove(Item1 = item)
+
+/proc/test_registry_remove_no_args(list/target)
+    registry_result = target.Remove()
+
+/proc/test_registry_find_call(list/target, item)
+    registry_result = target.Find(item)

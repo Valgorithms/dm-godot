@@ -1259,7 +1259,25 @@ public sealed partial class DmRuntime {
                     }
                     case DreamProcOpcode.DereferenceCall: {
                         var name = Project.String(frame.Reader.Int());
-                        var args = Arguments(frame, fiber.ConstructingMob);
+                        var mode = frame.Reader.Byte(); var count = frame.Reader.Int();
+                        if (name == "Remove") {
+                            if ((uint)count >= (uint)frame.Stack.Count) throw new CompatibilityException("Invalid method argument count.");
+                            // The compiler puts the receiver below the encoded number of stack arguments.
+                            var receiver = frame.Stack[frame.Stack.Count - 1 - count].Value;
+                            if (receiver is DmAssocList)
+                                throw new CompatibilityException("Strict associative list removal is not implemented.");
+                            if (receiver is DmList list) {
+                                if (!Project.HasNativeListRemove)
+                                    throw new CompatibilityException("Unrecognized native /list/Remove declaration is not implemented.");
+                                if (mode != 1 || count != 1)
+                                    throw new CompatibilityException("list.Remove requires one positional datum argument.");
+                                var item = frame.Pop();
+                                frame.Pop();
+                                frame.Push(RemoveObject(list, item) ? 1 : 0);
+                                break;
+                            }
+                        }
+                        var args = Arguments(frame, mode, count, fiber.ConstructingMob);
                         if (frame.Pop().Value is not DmObject instance)
                             throw new CompatibilityException($"Cannot call method '{name}' on a null or non-object receiver.");
                         var proc = ResolveProc(instance.TypeId, name, fiber.ConstructingMob)
@@ -1382,6 +1400,20 @@ public sealed partial class DmRuntime {
                             Set(frame, reference, value);
                         }
                         if (opcode == DreamProcOpcode.Append) frame.Push(value);
+                        break;
+                    }
+                    case DreamProcOpcode.Remove: {
+                        var reference = frame.Reader.Reference();
+                        if (reference.Kind is not (8 or 9 or 10))
+                            throw new CompatibilityException("List removal requires an argument, local or global variable.");
+                        var item = frame.Pop();
+                        var target = Get(frame, reference);
+                        if (target.Value is DmAssocList)
+                            throw new CompatibilityException("Strict associative list removal is not implemented.");
+                        if (target.Value is not DmList list)
+                            throw new CompatibilityException("Compound removal on this receiver is not implemented.");
+                        RemoveObject(list, item);
+                        frame.Push(target);
                         break;
                     }
                     case DreamProcOpcode.FormatString: {
@@ -1608,12 +1640,17 @@ public sealed partial class DmRuntime {
         return matches ? 1 : 0;
     }
 
+    private bool IsListDatum(DmValue item, string operation) {
+        if (item.Value is DmObject obj && (uint)obj.TypeId < (uint)Data.Types.Length) {
+            if (!HasTypeIdentity(obj.TypeId, obj.TypePath, operation))
+                throw new CompatibilityException($"The {operation} operand has inconsistent object type identity.");
+            return HasDatumAncestry(obj.TypeId, operation, out _);
+        }
+        return false;
+    }
+
     private void AppendObject(DmList list, DmValue item) {
-        if (item.Value is not DmObject obj || (uint)obj.TypeId >= (uint)Data.Types.Length)
-            throw new CompatibilityException("List append requires a single datum object.");
-        if (!HasTypeIdentity(obj.TypeId, obj.TypePath, "list append"))
-            throw new CompatibilityException("List append has inconsistent object type identity.");
-        if (!HasDatumAncestry(obj.TypeId, "list append", out _))
+        if (!IsListDatum(item, "list append"))
             throw new CompatibilityException("List append requires a single datum object.");
 
         var values = list.Values;
@@ -1628,6 +1665,35 @@ public sealed partial class DmRuntime {
         ChargeListAllocation(1);
         if (capacity != values.Capacity) values.Capacity = capacity;
         values.Add(item);
+    }
+
+    private bool RemoveObject(DmList list, DmValue item) {
+        const string operation = "list removal";
+        if (!IsListDatum(item, operation))
+            throw new CompatibilityException("List removal requires a single datum object. Other operands are not implemented.");
+        var values = list.Values;
+        for (var index = values.Count - 1; index >= 0; index--) {
+            ChargeWork(1, operation);
+            if (!ReferenceEquals(values[index].Value, item.Value)) continue;
+
+            // Reserve the suffix shift and clearing of the final slot before
+            // touching either collection. No list slots are allocated or refunded.
+            ChargeWork(values.Count - index, operation);
+            if (list.Associations.Count != 0) {
+                // Public host dictionaries may have tombstones and non-DM keys.
+                // A colliding stored key can receive Equals during Remove. Bound
+                // the slot scan and chain walk and check key types before mutation.
+                ChargeWork((long)list.Associations.EnsureCapacity(0) + list.Associations.Count + 1, operation);
+                foreach (var pair in list.Associations) {
+                    if (pair.Key.Value is not (null or float or string or DmTypeReference or DmResource or DmObject or DmList or DmAssocList))
+                        throw new CompatibilityException("List removal association key representation is not implemented.");
+                }
+                list.Associations.Remove(item);
+            }
+            values.RemoveAt(index);
+            return true;
+        }
+        return false;
     }
 
     private DmValue Subtract(DmValue left, DmValue right) {
@@ -1886,12 +1952,10 @@ public sealed partial class DmRuntime {
             throw new CompatibilityException("Map atom stringification is not implemented.");
         _logs.Add(new(Time, FormatValue(value)));
     }
-    private DmValue[] Arguments(Frame frame, bool meter = false) {
-        var kind = frame.Reader.Byte(); var count = frame.Reader.Int();
+    private DmValue[] Arguments(Frame frame, bool meter = false) =>
+        Arguments(frame, frame.Reader.Byte(), frame.Reader.Int(), meter);
+    private DmValue[] Arguments(Frame frame, byte kind, int count, bool meter = false) {
         if (meter && count >= 0) MobWork(kind == 4 ? frame.Arguments.Length : 2L * count);
-        return Arguments(frame, kind, count);
-    }
-    private static DmValue[] Arguments(Frame frame, byte kind, int count) {
         return kind switch {
             0 when count == 0 => [], 1 => frame.PopMany(count), 4 when count == 0 => [.. frame.Arguments],
             _ => throw new CompatibilityException($"Call argument mode {kind} is not implemented.")

@@ -5136,6 +5136,219 @@ foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
     }));
 }
 
+foreach (var artifact in new[] { semanticsPath, optimizedPath }) {
+    CompiledProject RandomProject(Action<JsonNode>? configure = null) => StartupProject(artifact,
+        globalInitializer: "test_dispatch_world", worldInitializer: "test_dispatch_world", configure: configure);
+
+    DmRuntime RandomRuntime(CompiledProject project, int budget = DmRuntime.DefaultInstructionBudget) {
+        var runtime = new DmRuntime(project) { InstructionBudget = budget };
+        runtime.Boot();
+        return runtime;
+    }
+
+    float Draw(DmRuntime runtime, int low, int high) {
+        runtime.InvokeGlobal("test_rand_bounds", low, high);
+        var result = runtime.GetGlobal("rand_result").Value;
+        Check(result is float n && n >= low && n <= high && n == MathF.Truncate(n),
+            $"rand({low},{high}) returned an out-of-range or nonintegral result: {result}");
+        return (float)result!;
+    }
+
+    void Seed(DmRuntime runtime, int seed) => runtime.InvokeGlobal("test_rand_seed", seed);
+
+    tests.Add(($"seeded HUD draws match the reference and retain separate runtime streams: {artifact}", () => {
+        var project = RandomProject();
+        var first = RandomRuntime(project);
+        var second = RandomRuntime(project);
+        // Unseeded startup can validate only shape and range.
+        first.InvokeGlobal("test_rand_hud");
+        Check(first.GetGlobal("rand_result").Value is string { Length: 10 } text &&
+            text[0] is >= '1' and <= '9' && text[1..] == " moderate", "Unexpected unseeded HUD state.");
+
+        // Values come from isolated DreamMaker/DreamDaemon 516.1688 fixtures.
+        Seed(first, 42);
+        Seed(second, -17);
+        first.InvokeGlobal("test_rand_hud");
+        Check(first.GetGlobal("rand_result").Value is "4 moderate", "Seeded HUD state missed the native literal.");
+        Check(Draw(second, 1, 9) == 8 && Draw(first, 1, 9) == 8 && Draw(second, 1, 9) == 1,
+            "Interleaving worlds advanced the wrong stream.");
+        Seed(first, 17);
+        var mixed = new[] { Draw(first, 1, 9), Draw(first, 10, 13), Draw(first, -3, 3),
+            Draw(first, 1, 9), Draw(first, -5, -2), Draw(first, 1, 9) };
+        Check(mixed.SequenceEqual(new float[] { 3, 10, 0, 8, -5, 8 }) && Draw(second, 1, 9) == 5,
+            "Resetting or changing integer ranges lost the reference ordering.");
+        Seed(first, 42);
+        Check(Draw(first, -32768, -32768) == -32768 && Draw(first, 32767, 32767) == 32767 && Draw(first, 1, 9) == 9,
+            "A singleton at a signed bound failed to consume one draw.");
+        Seed(first, 42);
+        var values = Enumerable.Range(0, 20).Select(_ => Draw(first, 1, 9)).ToArray();
+        Check(values.Min() == 1 && values.Max() == 9, "The native seeded sample included both endpoints.");
+    }));
+
+    tests.Add(($"seeded native rand vectors distinguish scaling and state wraparound: {artifact}", () => {
+        var runtime = RandomRuntime(RandomProject());
+        Seed(runtime, 42);
+        var expected = new Dictionary<int, float> {
+            [1] = 4, [2] = 8, [623] = 1, [624] = 3, [625] = 1, [626] = 2,
+            [1247] = 5, [1248] = 3, [1249] = 6, [1250] = 7
+        };
+        for (var i = 1; i <= 1250; i++) {
+            var value = Draw(runtime, 1, 9);
+            if (expected.TryGetValue(i, out var wanted)) Check(value == wanted, $"Seed-42 d9 draw {i}: {value} instead of {wanted}.");
+        }
+        // Each expected draw is measured on 516.1688. The d9 and signed
+        // holdouts distinguish close integer and floating-point mappings.
+        foreach (var (seed, low, high, ordinal, wanted) in new[] {
+            (54297, 1, 9, 19, 8), (2036, 1, 9, 163, 2), (10718, 1, 9, 328, 1),
+            (42, 0, 32767, 1744, 29406), (42, 0, 32766, 1476, 14808),
+            (73, 0, 32766, 568, 5356), (1, -32768, -2, 1740, -30714)
+        }) {
+            Seed(runtime, seed);
+            for (var i = 1; i < ordinal; i++) Draw(runtime, low, high);
+            Check(Draw(runtime, low, high) == wanted, $"Native draw {ordinal} differed for seed {seed} and bounds {low},{high}.");
+        }
+    }));
+
+    foreach (var native in new[] { "rand", "rand_seed" }) {
+        tests.Add(($"only the native {native} declaration selects random handling: {artifact}", () => {
+            foreach (var alteration in new[] { "exact", "source", "formals", "typed", "owner", "attributes", "unlisted", "duplicate", "executable" }) {
+                var project = RandomProject(json => {
+                    var procs = json["Procs"]!.AsArray();
+                    var stub = procs.Single(proc => proc!["Name"]!.GetValue<string>() == native)!;
+                    var id = procs.IndexOf(stub);
+                    var globals = json["GlobalProcs"]!.AsArray();
+                    switch (alteration) {
+                        case "exact":
+                            foreach (var formal in stub["Arguments"]!.AsArray()) formal!["Type"] = 0;
+                            break;
+                        case "source": stub["SourceInfo"] = new JsonArray(new JsonObject { ["Offset"] = 0, ["Line"] = 1 }); break;
+                        case "formals": stub["Arguments"]![0]!["Name"] = "different"; break;
+                        case "typed": stub["Arguments"]![0]!["Type"] = 8; break;
+                        case "owner": stub["OwningTypeId"] = TypeId(json, "/datum/storage_only"); break;
+                        case "attributes": stub["Attributes"] = 32; break;
+                        case "unlisted": globals.RemoveAt(globals.Select(node => node!.GetValue<int>()).ToList().IndexOf(id)); break;
+                        case "duplicate": globals.Add(procs.Count); procs.Add(stub.DeepClone()); break;
+                        case "executable":
+                            var body = procs.Single(proc => proc!["Name"]!.GetValue<string>() == "test_rand_override")!;
+                            foreach (var field in new[] { "Bytecode", "SourceInfo", "MaxStackSize" })
+                                stub[field] = body[field]!.DeepClone();
+                            break;
+                    }
+                });
+                var runtime = RandomRuntime(project);
+                void Call() {
+                    if (native == "rand") runtime.InvokeGlobal("test_rand_bounds", 1, 1);
+                    else Seed(runtime, 42);
+                }
+                if (alteration == "exact") {
+                    Call();
+                    Check(native == "rand" ? runtime.GetGlobal("rand_result").Value is 1f : Draw(runtime, 1, 9) == 4,
+                        "The pinned native declaration with zero type flags did not bind.");
+                } else if (alteration == "executable") {
+                    Call();
+                    Check(runtime.GetGlobal("rand_result").Value is 37f, "Native handling intercepted an executable override.");
+                } else {
+                    Throws(Call, "not implemented");
+                    Check(runtime.GetGlobal("rand_result").Value is "untouched", "An unbound stub silently assigned a result.");
+                }
+            }
+        }));
+    }
+
+    tests.Add(($"rand rejects unsupported bounds and seeds before advancing its stream: {artifact}", () => {
+        var runtime = RandomRuntime(RandomProject());
+        Seed(runtime, 42);
+        foreach (var (low, high) in new (DmValue, DmValue)[] {
+            (-32769, 0), (0, 32768), (9, 1), (1.5f, 9), (1, float.NaN),
+            (float.NegativeInfinity, 9), (DmValue.Null, 9), (1, "9")
+        }) {
+            var error = StartupError<CompatibilityException>(() => runtime.InvokeGlobal("test_rand_bounds", low, high));
+            Check(error.Message.StartsWith("rand", StringComparison.OrdinalIgnoreCase), "Expected a rand operand diagnostic.");
+        }
+        foreach (var invalid in new DmValue[] { DmValue.Null, "42", 1.5f, float.PositiveInfinity, 16777218, -16777218 }) {
+            var error = StartupError<CompatibilityException>(() => runtime.InvokeGlobal("test_rand_seed", invalid));
+            Check(error.Message.StartsWith("rand", StringComparison.OrdinalIgnoreCase), "Expected a seed operand diagnostic.");
+        }
+        Check(runtime.GetGlobal("rand_result").Value is "untouched" && Draw(runtime, 1, 9) == 4,
+            "An invalid operand changed the previous result or the next native draw.");
+        foreach (var (edge, expected) in new[] { (-16777216, new float[] { 9, 1, 8, 9 }), (16777216, new float[] { 8, 9, 5, 8 }) }) {
+            Seed(runtime, edge);
+            Check(Enumerable.Range(0, 4).Select(_ => Draw(runtime, 1, 9)).SequenceEqual(expected),
+                "A seed boundary did not match the measured native sequence.");
+        }
+        Seed(runtime, 42);
+        var first = Draw(runtime, -32768, 32767);
+        Seed(runtime, 42);
+        Check(Draw(runtime, -32768, 32767) == first, "The full signed-width range did not repeat.");
+    }));
+
+    tests.Add(($"exhausted native RNG work preserves the next draw and a cold stream: {artifact}", () => {
+        const int budget = 2048;
+        var project = RandomProject(json => {
+            var procs = json["Procs"]!.AsArray();
+            JsonNode Proc(string name) => procs.Single(proc => proc!["Name"]!.GetValue<string>() == name)!;
+            // Keep the real Call/assignment encodings. Spend all but four
+            // dispatches on stack-neutral work before entering each wrapper.
+            foreach (var (source, target) in new[] { ("test_rand_bounds", "test_rand_named"), ("test_rand_seed", "test_rand_one") }) {
+                var copy = Proc(target);
+                var body = Convert.FromBase64String(Proc(source)["Bytecode"]!.GetValue<string>());
+                var code = new List<byte>();
+                for (var i = 0; i < (budget - 4) / 2; i++) {
+                    code.Add((byte)DreamProcOpcode.PushNull);
+                    code.Add((byte)DreamProcOpcode.Pop);
+                }
+                code.AddRange(body);
+                copy["Bytecode"] = Convert.ToBase64String(code.ToArray());
+                copy["SourceInfo"] = new JsonArray();
+            }
+        });
+        var warm = RandomRuntime(project, budget);
+        Seed(warm, 42);
+        Throws(() => warm.InvokeGlobal("test_rand_named", 1, 9), "budget exhausted during rand");
+        Throws(() => warm.InvokeGlobal("test_rand_one", 17), "budget exhausted during rand_seed");
+        Check(warm.GetGlobal("rand_result").Value is "untouched" && Draw(warm, 1, 9) == 4 && Draw(warm, 1, 9) == 8,
+            "A rejected draw or reseed changed the result or original sequence.");
+
+        // Enough for an already allocated seed buffer, too little for a new
+        // buffer plus initialization. A failed reservation must stay cold.
+        var cold = RandomRuntime(project, 1024);
+        Throws(() => cold.InvokeGlobal("test_rand_bounds", 1, 9), "budget exhausted during rand");
+        Throws(() => Seed(cold, 17), "budget exhausted during rand_seed");
+        Throws(() => cold.InvokeGlobal("test_rand_bounds", 1, 9), "budget exhausted during rand");
+        Check(cold.GetGlobal("rand_result").Value is "untouched", "A failed first draw assigned a result.");
+    }));
+
+    tests.Add(($"rand requires the verified two-positional call encoding: {artifact}", () => {
+        var runtime = RandomRuntime(RandomProject());
+        Seed(runtime, 42);
+        Throws(() => runtime.InvokeGlobal("test_rand_zero"), "two positional");
+        Throws(() => runtime.InvokeGlobal("test_rand_one", 9), "two positional");
+        Throws(() => runtime.InvokeGlobal("test_rand_named", 1, 9), "two positional");
+        Throws(() => runtime.InvokeGlobal("test_rand_seed_named", 17), "one positional");
+        Check(runtime.GetGlobal("rand_result").Value is "untouched" && Draw(runtime, 1, 9) == 4,
+            "An unsupported source call shape assigned a value or changed the seeded stream.");
+
+        foreach (var (mode, count) in new[] { (1, 3), (1, int.MaxValue), (4, 0) }) {
+            var project = RandomProject(json => {
+                var procs = json["Procs"]!.AsArray();
+                var caller = procs.Single(proc => proc!["Name"]!.GetValue<string>() == "test_rand_bounds")!;
+                var code = Convert.FromBase64String(caller["Bytecode"]!.GetValue<string>());
+                // Two three-byte argument references precede the compiled global Call.
+                Check(code[6] == (byte)DreamProcOpcode.Call && code[7] == 11 &&
+                    procs[BitConverter.ToInt32(code, 8)]!["Name"]!.GetValue<string>() == "rand" &&
+                    code[12] == 1 && BitConverter.ToInt32(code, 13) == 2,
+                    "The pinned compiler emitted a different two-bound rand call.");
+                code[12] = (byte)mode;
+                BitConverter.GetBytes(count).CopyTo(code, 13);
+                caller["Bytecode"] = Convert.ToBase64String(code);
+            });
+            var invalid = RandomRuntime(project);
+            Throws(() => invalid.InvokeGlobal("test_rand_bounds", 1, 9), "two positional");
+            Check(invalid.GetGlobal("rand_result").Value is "untouched", "An invalid rand wire shape assigned its destination.");
+        }
+    }));
+}
+
 var failed = 0;
 foreach (var (name, run) in tests) {
     try { run(); Console.WriteLine($"PASS {name}"); }

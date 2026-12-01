@@ -962,3 +962,30 @@ var/list/after_screen_new
 
 /proc/test_screen_as_mob(mob/subject)
     after_screen_new = list(subject.client, (subject in world), (subject in world.contents))
+
+var/rand_result = "untouched"
+
+/proc/test_rand_bounds(low, high)
+    rand_result = rand(low, high)
+
+/proc/test_rand_hud()
+    rand_result = "[rand(1,9)] moderate"
+
+/proc/test_rand_zero()
+    rand_result = rand()
+
+/proc/test_rand_one(high)
+    rand_result = rand(high)
+
+/proc/test_rand_named(low, high)
+    rand_result = rand(L = low, H = high)
+
+/proc/test_rand_seed(value)
+    rand_seed(value)
+
+/proc/test_rand_seed_named(value)
+    rand_seed(Seed = value)
+
+/proc/test_rand_override()
+    rand_result = 37
+    return 37

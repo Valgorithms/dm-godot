@@ -5,5 +5,6 @@
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/DmGodot.Runtime.Tests/DmGodot.Runtime.Tests.csproj" />
+    <Project Path="tests/DmGodot.Host.Tests/DmGodot.Host.Tests.csproj" />
   </Folder>
 </Solution>

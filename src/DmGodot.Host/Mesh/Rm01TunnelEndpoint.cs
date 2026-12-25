@@ -530,12 +530,13 @@ public sealed class Rm01TunnelEndpoint : IAsyncDisposable {
             var task = Task.Run(() => HandleConnectionAsync(client, token));
             lock (_activeGate) {
                 _activeTasks.Add(task);
+                // Register removal after Add under the same lock so an early-completing task can never leak.
+                _ = task.ContinueWith(completed => {
+                    lock (_activeGate) {
+                        _activeTasks.Remove(completed);
+                    }
+                }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
             }
-            _ = task.ContinueWith(completed => {
-                lock (_activeGate) {
-                    _activeTasks.Remove(completed);
-                }
-            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         }
     }
 
@@ -669,7 +670,8 @@ public sealed class Rm01TunnelEndpoint : IAsyncDisposable {
         var dirPrefix = stateDir.EndsWith(Path.DirectorySeparatorChar)
             ? stateDir
             : stateDir + Path.DirectorySeparatorChar;
-        if (!fullPath.StartsWith(dirPrefix, StringComparison.Ordinal))
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (!fullPath.StartsWith(dirPrefix, comparison))
             throw new InvalidDataException($"IPC file '{label}' escapes the state directory.");
 
         var info = new FileInfo(fullPath);
@@ -683,7 +685,7 @@ public sealed class Rm01TunnelEndpoint : IAsyncDisposable {
             throw new InvalidDataException($"IPC file '{label}' size is out of bounds.");
 
         var buffer = new byte[(int)info.Length];
-        using var stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         var offset = 0;
         while (offset < buffer.Length) {
             var read = stream.Read(buffer, offset, buffer.Length - offset);

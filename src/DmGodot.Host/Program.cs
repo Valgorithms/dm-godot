@@ -161,9 +161,16 @@ internal sealed class Peer(string id, TcpClient socket, ChannelWriter<Inbound> i
     public string Id { get; } = id;
     private readonly Channel<string> _output = Channel.CreateBounded<string>(128);
     private readonly CancellationTokenSource _stop = CancellationTokenSource.CreateLinkedTokenSource(serverToken);
+    private int _closed;
     public void Start() { _ = Read(); _ = Write(); }
     public void Send(object message) { if (!_output.Writer.TryWrite(JsonSerializer.Serialize(message))) Close(); }
-    public void Close() { _stop.Cancel(); _output.Writer.TryComplete(); socket.Dispose(); }
+    public void Close() {
+        if (Interlocked.Exchange(ref _closed, 1) != 0) return;
+        try { _stop.Cancel(); } catch (ObjectDisposedException) { }
+        _output.Writer.TryComplete();
+        socket.Dispose();
+        _stop.Dispose();
+    }
 
     private async Task Read() {
         try {

@@ -458,6 +458,26 @@ AddAsync("loopback RM01 listener enforces auth, handshake, malformed-frame recov
     await ThrowsAsync<ArgumentOutOfRangeException>(() => Rm01TunnelEndpoint.SendLoopbackRequestAsync("127.0.0.1", 0, capsReq));
 });
 
+AddSync("ReadIpcEndpoint tolerates concurrent ReadWrite file handles", () => {
+    WithTempDir(dir => {
+        var token = NewHexToken();
+        var infoJson = JsonSerializer.Serialize(new {
+            schema = Rm01IpcInfo.ExpectedSchema,
+            host = "127.0.0.1",
+            port = 45120,
+            pid = 42,
+            token_file = Rm01IpcInfo.TokenFileName,
+            php_version = "8.6.1",
+            started_unix = 1700000000L,
+        });
+        WriteIpcFiles(dir, infoJson, token + "\n");
+        var infoPath = Path.Combine(dir, Rm01IpcInfo.InfoFileName);
+        using var hold = new FileStream(infoPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+        var (info, readToken) = Rm01TunnelEndpoint.ReadIpcEndpoint(dir);
+        Check(info.Port == 45120 && readToken == token, "Expected ReadIpcEndpoint to succeed while another writer holds ReadWrite share.");
+    });
+});
+
 var failed = 0;
 foreach (var (name, run) in tests) {
     try {
